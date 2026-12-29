@@ -1078,17 +1078,22 @@ class RuntimeOrchestratorSessionBridge extends OrchestratorSessionBridge {
   }
 
   @override
-  void selectModelForAgent(
+  bool selectModelForAgent(
     ChatSession session,
     String agentId,
     String? modelId, {
     String? effort,
   }) {
-    WorkspaceOrchestratorHost.applyModelSelection(
+    final matched = WorkspaceOrchestratorHost.applyModelSelection(
       session,
       agentId: agentId,
       modelId: modelId,
       effort: effort,
     );
+    if (matched == null &&
+        WorkspaceOrchestratorHost.isExplicitCodexRelayRef(agentId, modelId)) {
+      return false;
+    }
+    return true;
   }
 }

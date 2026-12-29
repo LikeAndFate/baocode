@@ -61,6 +61,9 @@ class ClaudeLaunch {
     this.env,
     this.builtinCore = false,
     this.pluginId,
+    this.pluginProviderRoute,
+    this.codexGrantId,
+    this.pluginRouteKey,
     this.settingsPath,
     this.promptPath,
     this.directories = const [],
@@ -203,6 +206,20 @@ class ClaudeLaunch {
   /// (`@plugin:<pluginId>/<modelId>`).
   final String? pluginId;
 
+  /// Optional local ModelProxy relay route payload passed to trusted local
+  /// plugin sessions (`session/create` `providerRoute`). Never placed in CLI
+  /// arguments or persisted in session files.
+  final Map<String, Object?>? pluginProviderRoute;
+
+  /// Active revocable [CodexProxyGrant.id] owned by this launch when
+  /// [pluginProviderRoute] is set; revoked when the transport closes or fails.
+  final String? codexGrantId;
+
+  /// Non-sensitive route identity stored in plugin sync markers (e.g.
+  /// `'provider:<providerId>'`, or `null` for native account mode) so thread
+  /// resumption only reuses threads created on the same route.
+  final String? pluginRouteKey;
+
   /// A file the flag settings ([settings]) are written to, given in their
   /// place: so that a key in them is in no command line.
   final String? settingsPath;
@@ -262,6 +279,9 @@ class ClaudeLaunch {
     env: env ?? this.env,
     builtinCore: builtinCore,
     pluginId: pluginId,
+    pluginProviderRoute: pluginProviderRoute,
+    codexGrantId: codexGrantId,
+    pluginRouteKey: pluginRouteKey,
     settingsPath: settingsPath ?? this.settingsPath,
     promptPath: promptPath ?? this.promptPath,
     directories: directories,

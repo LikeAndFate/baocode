@@ -7228,6 +7228,27 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modelsDefaultLast => 'Last picked';
 
   @override
+  String get modelsDefaultCli => 'Default CLI for New Sessions';
+
+  @override
+  String get modelsDefaultCliDescription =>
+      'Unset, a new session starts with the CLI last used.';
+
+  @override
+  String get modelsDefaultCliLast => 'Last used';
+
+  @override
+  String modelsDefaultForCli(String cli) {
+    return '$cli Default Model';
+  }
+
+  @override
+  String get modelsDefaultForCliLast => 'Last picked on this CLI';
+
+  @override
+  String get modelsDefaultBadge => 'Default';
+
+  @override
   String modelsChoiceLabel(String label, String value) {
     return '$label: $value';
   }

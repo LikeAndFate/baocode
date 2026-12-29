@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   findExecutable,
   parseCliArgs,
   type HealthCheckResult,
   type KernelHostContext,
+  type PluginProviderRoute,
 } from "@baocode/kernel-sdk";
 import { CodexClient, resolveCodexSpawnCommand, type CodexClientOptions } from "./client.ts";
 
@@ -299,24 +300,117 @@ export function codexEnvironment(ctx: KernelHostContext, home?: string) {
   return env;
 }
 
+export const BAOCODE_PROXY_PROVIDER_ID = "baocode_proxy";
+export const BAOCODE_PROXY_KEY_ENV = "BAOCODE_CODEX_PROXY_KEY";
+
+const CONFLICTING_RELAY_AUTH_ENV = [
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_ORG_ID",
+  "OPENAI_ORGANIZATION",
+  "OPENAI_PROJECT",
+  "CHATGPT_ACCESS_TOKEN",
+] as const;
+
+export interface ProviderRouteSpawnOptions {
+  codexHome: string;
+  extraArgs: string[];
+  env: Record<string, string | undefined>;
+}
+
+/**
+ * Returns a persistent, per-provider isolated `CODEX_HOME` directory for
+ * BaoCode relay sessions, keeping relay threads separate from OAuth accounts
+ * and ambient `~/.codex`.
+ */
+export function relayCodexHome(ctx: KernelHostContext, providerId: string): string {
+  const sanitized = providerId.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "relay";
+  const digest = createHash("sha256").update(providerId).digest("hex").slice(0, 12);
+  const root = ctx.pluginDataDir || join(tmpdir(), "baocode-codex-relays");
+  const dir = join(root, "relay-homes", `${sanitized}-${digest}`, "codex-home");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function mergeNoProxy(
+  existingUpper: string | undefined,
+  existingLower: string | undefined,
+  routeNoProxy: string | undefined,
+): string {
+  const seen = new Set<string>();
+  const addList = (raw: string | undefined) => {
+    if (!raw) return;
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) seen.add(trimmed);
+    }
+  };
+  addList(existingUpper);
+  addList(existingLower);
+  addList(routeNoProxy);
+  seen.add("127.0.0.1");
+  seen.add("localhost");
+  return [...seen].join(",");
+}
+
+/**
+ * Builds isolated `CODEX_HOME`, `-c` overrides, and child environment for a
+ * Codex CLI process routed through BaoCode's local Responses proxy.
+ */
+export function buildProviderRouteSpawn(
+  ctx: KernelHostContext,
+  route: PluginProviderRoute,
+  baseEnv: Record<string, string | undefined> = ctx.env,
+): ProviderRouteSpawnOptions {
+  const codexHome = relayCodexHome(ctx, route.providerId);
+  const env: Record<string, string | undefined> = { ...baseEnv };
+  for (const key of CONFLICTING_RELAY_AUTH_ENV) {
+    delete env[key];
+  }
+  const mergedNoProxy = mergeNoProxy(env.NO_PROXY, env.no_proxy, route.noProxy);
+  env.CODEX_HOME = codexHome;
+  env[BAOCODE_PROXY_KEY_ENV] = route.apiKey;
+  env.NO_PROXY = mergedNoProxy;
+  env.no_proxy = mergedNoProxy;
+  const providerName = route.providerName?.trim() || "BaoCode Proxy";
+  const extraArgs = [
+    "-c",
+    `model_provider=${JSON.stringify(BAOCODE_PROXY_PROVIDER_ID)}`,
+    "-c",
+    `model_providers.${BAOCODE_PROXY_PROVIDER_ID}.name=${JSON.stringify(providerName)}`,
+    "-c",
+    `model_providers.${BAOCODE_PROXY_PROVIDER_ID}.base_url=${JSON.stringify(route.baseUrl)}`,
+    "-c",
+    `model_providers.${BAOCODE_PROXY_PROVIDER_ID}.wire_api=${JSON.stringify(route.wireApi)}`,
+    "-c",
+    `model_providers.${BAOCODE_PROXY_PROVIDER_ID}.env_key=${JSON.stringify(BAOCODE_PROXY_KEY_ENV)}`,
+  ];
+  return { codexHome, extraArgs, env };
+}
+
 /** Short-lived connections for host requests, never shared with a chat. */
 export async function openCodex(
   ctx: KernelHostContext,
   signal?: AbortSignal,
   hooks: Pick<CodexClientOptions, "onNotification" | "onExit" | "onRequest" | "cwd"> & {
     codexHome?: string;
+    providerRoute?: PluginProviderRoute;
   } = {},
 ): Promise<CodexClient> {
   const executable = resolveCodexBinary(ctx);
   if (!executable) throw new Error(`Codex not found. Install with: ${INSTALL_COMMAND}`);
-  const { codexHome, ...clientHooks } = hooks;
-  const effectiveHome = codexHome ?? readActiveCodexHomeSync(ctx.pluginDataDir);
-  const env = codexEnvironment(ctx, effectiveHome);
+  const { codexHome, providerRoute, ...clientHooks } = hooks;
+  const routeSpawn = providerRoute
+    ? buildProviderRouteSpawn(ctx, providerRoute, ctx.env)
+    : null;
+  const effectiveHome =
+    routeSpawn?.codexHome ?? codexHome ?? readActiveCodexHomeSync(ctx.pluginDataDir);
+  const env = routeSpawn ? routeSpawn.env : codexEnvironment(ctx, effectiveHome);
   const client = new CodexClient({
     executable,
     signal,
     env,
-    extraArgs: resolveExtraArgs(ctx),
+    extraArgs: [...resolveExtraArgs(ctx), ...(routeSpawn?.extraArgs ?? [])],
     requestTimeoutMs: CATALOG_TIMEOUT_MS,
     onRequest: (id, method) => client.respondError(id, -32601, `Unsupported request: ${method}`),
     ...clientHooks,

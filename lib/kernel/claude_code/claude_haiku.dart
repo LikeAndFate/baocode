@@ -19,7 +19,12 @@ import '../../usage/usage_ledger.dart';
 import '../../usage/usage_record.dart';
 import '../agent_kernel.dart' show KernelCapability;
 import '../plugins/kernel_plugin_manager.dart'
-    show KernelPluginManager, parsePluginModelRef, pluginDefaultModelId;
+    show
+        KernelPluginManager,
+        parsePluginModelRef,
+        parsePluginRoutedModelRef,
+        pluginDefaultModelId,
+        pluginModelRef;
 import 'claude_code_transport.dart' show ClaudeLaunch;
 import 'claude_core_setting.dart';
 import 'claude_haiku_stub.dart'
@@ -502,6 +507,54 @@ Future<String?> _tryPluginAuxiliaryPrompt(
     }
     return null;
   }
+  final routed = parsePluginRoutedModelRef(pluginModelRef(pluginId, modelId));
+  CodexProxyGrant? grant;
+  Map<String, Object?>? providerRoute;
+  var effectiveModel = modelId == pluginDefaultModelId ? null : modelId;
+  if (routed != null) {
+    if (isRemote || !record.isTrustedCodexRelay) {
+      if (strict) {
+        throw ClaudeHaikuException(
+          isRemote
+              ? '$label relay models are not supported on remote workspaces.'
+              : '$label does not support OpenAI Responses relay routing.',
+        );
+      }
+      return null;
+    }
+    final resolved = ModelProviders.current.resolveCodexRelayModel(
+      routed.providerId,
+      routed.modelId,
+    );
+    if (resolved == null) {
+      if (strict) {
+        throw ClaudeHaikuException(
+          'Selected $label relay model is unavailable.',
+        );
+      }
+      return null;
+    }
+    try {
+      grant = await openCodexProxyGrant(
+        resolved.provider,
+        purpose: UsageClass.auxiliary,
+      );
+    } on Object catch (error) {
+      if (strict) {
+        throw ClaudeHaikuException('${resolved.provider.name}: $error');
+      }
+      return null;
+    }
+    providerRoute = {
+      'providerId': resolved.provider.id,
+      'providerName': resolved.provider.name,
+      'baseUrl': grant.baseUrl,
+      'apiKey': grant.token,
+      'wireApi': 'responses',
+      'noProxy': ?grant.noProxy,
+    };
+    effectiveModel = resolved.model.id;
+  }
   var cancelled = false;
   if (cancel != null) {
     unawaited(cancel.then((_) => cancelled = true));
@@ -512,8 +565,9 @@ Future<String?> _tryPluginAuxiliaryPrompt(
       record.id,
       prompt: prompt,
       systemPrompt: system.isEmpty ? null : system,
-      model: modelId == pluginDefaultModelId ? null : modelId,
+      model: effectiveModel,
       cwd: isRemote ? null : cwd,
+      providerRoute: providerRoute,
       cancel: cancel,
     );
   } on RpcCancelled {
@@ -522,6 +576,10 @@ Future<String?> _tryPluginAuxiliaryPrompt(
     if (cancelled) throw const ClaudeHaikuCancelled();
     if (strict) throw ClaudeHaikuException('$label: $error');
     return null;
+  } finally {
+    if (grant != null) {
+      revokeCodexProxyGrant(grant.id);
+    }
   }
   if (cancelled) throw const ClaudeHaikuCancelled();
   if (text == null || text.trim().isEmpty) {

@@ -736,6 +736,8 @@ class ClaudeCodeKernel
   /// shows it: to the first offered upstream's model.
   String? get _model {
     final picked = _pickedModel;
+    final normalized = _providers.remapLegacyModelRef(picked);
+    if (parsePluginRoutedModelRef(normalized) != null) return normalized;
     if (_resolveCustom(picked) != null) return picked;
     if (_resolvePlugin(picked) != null) return picked;
     if (parsePluginModelRef(picked) != null) {
@@ -947,9 +949,14 @@ class ClaudeCodeKernel
   ({String provider, String? model, String? effort, int? window})
   get _launchTarget {
     if (_plugin case (:final record, :final modelId)) {
+      final routed = parsePluginRoutedModelRef(
+        pluginModelRef(record.id, modelId),
+      );
       return (
         provider: _providerKey,
-        model: modelId == pluginDefaultModelId ? null : modelId,
+        model: routed != null
+            ? routed.modelId
+            : (modelId == pluginDefaultModelId ? null : modelId),
         effort: _pluginEffortFor(record.id, modelId),
         window: _pluginAutocompactFor(record.id, modelId),
       );
@@ -998,6 +1005,20 @@ class ClaudeCodeKernel
       // the model's window.
       final custom = _custom;
       final plugin = _plugin;
+      final normalizedModel = _providers.remapLegacyModelRef(_model);
+      final routedPluginRef = parsePluginRoutedModelRef(normalizedModel);
+      final pluginRelay = _resolvePluginRelay(normalizedModel);
+      if (routedPluginRef != null && pluginRelay == null) {
+        final isRemote = RemoteLocation.isRemote(_cwd);
+        throw ClaudeUnavailable(
+          isRemote
+              ? 'Codex relay models are only available on local workspaces.'
+              : 'The selected Codex relay model is unavailable.',
+          detail: isRemote
+              ? 'Switch to a native Codex account or another remote-capable model.'
+              : 'Re-select an enabled OpenAI Responses model in the picker or check Settings → Models.',
+        );
+      }
       final target = _launchTarget;
       final (:model, :effort, provider: _, window: _) = target;
       // Through the proxy, the effort goes with the model's name; to
@@ -1053,8 +1074,9 @@ class ClaudeCodeKernel
         };
       }
       _launchedProvider = target.provider;
-      _launchedModel = custom != null ? _model : null;
+      _launchedModel = (custom != null || pluginRelay != null) ? _model : null;
       _modelRefused = false;
+      _modelRefusedMessage = null;
       _launchedWindow = _autocompact;
       // Counted again by the CLI it starts: until then, the window it has.
       _contextReported = false;
@@ -1069,77 +1091,130 @@ class ClaudeCodeKernel
         ...?workspace?.folders,
         ...?workspace?.reaches,
       ];
-      final transport = await _start(
-        _launched = ClaudeLaunch(
-          cwd: _cwd,
-          sdkServers: sdkServers,
-          resume: _sessionId,
-          model: model,
-          // Plan is entered once started.
-          permissionMode: _cliMode = _cliApproval,
-          autoModeDuringPlan: _planReviewed = _reviewsPlan,
-          effort:
-              plugin != null ||
-                  (direct && (custom == null || _cliEfforts.contains(effort)))
-              ? effort
-              : null,
-          fast: plugin != null
-              ? _pluginLaunchFastFor(plugin.record.id, plugin.modelId)
-              : null,
-          thinking:
-              plugin == null && custom != null && direct && effort == 'none'
-              ? false
-              : null,
-          autocompact: plugin != null
-              ? _pluginAutocompactFor(plugin.record.id, plugin.modelId)
-              : _autocompact,
-          switches: _appliedSwitches,
-          attribution: CommitAttribution.current(),
-          env: plugin != null ? null : env,
-          // Antigravity's models on BaoCode's own core alone: the session's,
-          // or those its roles pick (a subagent's).
-          builtinCore:
-              plugin == null &&
-              custom != null &&
-              _providers.builtinCoreOnly(custom.$1),
-          pluginId: plugin?.record.id,
-          directories: launchDirs,
-          folderInstructions: workspace?.folders.isNotEmpty ?? false,
-          // Long pastes are kept on this machine: only its agent reads them.
-          // A remote one's reads the files of this machine's copied there.
-          readable: RemoteLocation.isRemote(_cwd)
-              ? RemoteDrops.folders
-              : [?PasteStore.directory],
-          instructions: workspace?.instructions,
-          ownPrompt: workspace?.ownPrompt ?? false,
-          approvesAll: workspace?.approvesAll ?? false,
-          noQuestions: workspace?.noQuestions ?? false,
-          tools: workspace?.tools,
-          userServers: workspace?.userServers ?? false,
-          allowed: workspace?.allowedTools ?? const [],
-          disallowedTools: workspace?.disallowedTools ?? const [],
-          models: switch (custom) {
-            (final provider, _) => _requestedModels(provider),
-            null => const [],
-          },
-          additionalModels: switch (custom) {
-            (final provider, _)
-                when isModelProxyUrl(
-                  env?[ClaudeModelVariables.baseUrl],
-                  provider.id,
-                ) =>
-              _providers.proxyModelRefs,
-            _ => const [],
-          },
-        ),
-      );
+      CodexProxyGrant? codexGrant;
+      Map<String, Object?>? pluginProviderRoute;
+      String? pluginRouteKey;
+      if (pluginRelay != null) {
+        try {
+          codexGrant = await openCodexProxyGrant(
+            pluginRelay.provider,
+            sessionId: _sessionId,
+            parentSessionId: effectiveParentSessionId,
+            workerId:
+                effectiveParentSessionId != null &&
+                    _sessionId != null &&
+                    _sessionId != effectiveParentSessionId
+                ? _sessionId
+                : null,
+            workerName: effectiveWorkerName,
+          );
+        } on Object catch (error) {
+          throw ClaudeUnavailable(
+            '${pluginRelay.provider.name} could not be set up for Codex',
+            detail: '$error',
+          );
+        }
+        pluginProviderRoute = {
+          'providerId': pluginRelay.provider.id,
+          'providerName': pluginRelay.provider.name,
+          'baseUrl': codexGrant.baseUrl,
+          'apiKey': codexGrant.token,
+          'wireApi': 'responses',
+          'noProxy': ?codexGrant.noProxy,
+        };
+        pluginRouteKey = 'provider:${pluginRelay.provider.id}';
+      }
+      final ClaudeCodeTransport transport;
+      try {
+        transport = await _start(
+          _launched = ClaudeLaunch(
+            cwd: _cwd,
+            sdkServers: sdkServers,
+            resume: _sessionId,
+            model: model,
+            // Plan is entered once started.
+            permissionMode: _cliMode = _cliApproval,
+            autoModeDuringPlan: _planReviewed = _reviewsPlan,
+            effort:
+                plugin != null ||
+                    (direct && (custom == null || _cliEfforts.contains(effort)))
+                ? effort
+                : null,
+            fast: plugin != null
+                ? _pluginLaunchFastFor(plugin.record.id, plugin.modelId)
+                : null,
+            thinking:
+                plugin == null && custom != null && direct && effort == 'none'
+                ? false
+                : null,
+            autocompact: plugin != null
+                ? _pluginAutocompactFor(plugin.record.id, plugin.modelId)
+                : _autocompact,
+            switches: _appliedSwitches,
+            attribution: CommitAttribution.current(),
+            env: plugin != null ? null : env,
+            // Antigravity's models on BaoCode's own core alone: the session's,
+            // or those its roles pick (a subagent's).
+            builtinCore:
+                plugin == null &&
+                custom != null &&
+                _providers.builtinCoreOnly(custom.$1),
+            pluginId: plugin?.record.id,
+            pluginProviderRoute: pluginProviderRoute,
+            codexGrantId: codexGrant?.id,
+            pluginRouteKey: pluginRouteKey,
+            directories: launchDirs,
+            folderInstructions: workspace?.folders.isNotEmpty ?? false,
+            // Long pastes are kept on this machine: only its agent reads them.
+            // A remote one's reads the files of this machine's copied there.
+            readable: RemoteLocation.isRemote(_cwd)
+                ? RemoteDrops.folders
+                : [?PasteStore.directory],
+            instructions: workspace?.instructions,
+            ownPrompt: workspace?.ownPrompt ?? false,
+            approvesAll: workspace?.approvesAll ?? false,
+            noQuestions: workspace?.noQuestions ?? false,
+            tools: workspace?.tools,
+            userServers: workspace?.userServers ?? false,
+            allowed: workspace?.allowedTools ?? const [],
+            disallowedTools: workspace?.disallowedTools ?? const [],
+            models: switch (custom) {
+              (final provider, _) => _requestedModels(provider),
+              null => const [],
+            },
+            additionalModels: switch (custom) {
+              (final provider, _)
+                  when isModelProxyUrl(
+                    env?[ClaudeModelVariables.baseUrl],
+                    provider.id,
+                  ) =>
+                _providers.proxyModelRefs,
+              _ => const [],
+            },
+          ),
+        );
+      } on Object {
+        if (codexGrant != null) revokeCodexProxyGrant(codexGrant.id);
+        rethrow;
+      }
       if (_disposed) {
+        if (codexGrant != null) revokeCodexProxyGrant(codexGrant.id);
         transport.close();
         return;
       }
       _transport = transport;
-      // Share the request merger; custom providers record their calls already.
+      // Share the request merger; custom providers and relayed Codex sessions
+      // record their calls directly through ModelProxy.
       _usage = switch (plugin) {
+        // Relayed plugin sessions (e.g. Codex via ModelProxy Responses) already
+        // record every HTTP request in ModelProxy; do not double-count via
+        // AgyUsageMeter.
+        _ when plugin != null && pluginRelay != null => ClaudeUsageMeter(
+          record: (call, {trace}) {},
+          session: () => _sessionId,
+          parentSessionId: effectiveParentSessionId,
+          workerName: effectiveWorkerName,
+        ),
         // Claude-stream plugins (such as Antigravity) bypass the local proxy:
         // record turn, subagent, and swarm worker calls directly.
         (:final record, modelId: final selectedModel)
@@ -1345,6 +1420,9 @@ class ClaudeCodeKernel
     }
     _transport = null;
     _launchedSdkTools = null;
+    _changeGen++;
+    _modelRefused = false;
+    _modelRefusedMessage = null;
     _sendsNow = false;
     _interruptSparesBackground = false;
     _cliWorking = false;
@@ -1363,7 +1441,22 @@ class ClaudeCodeKernel
         (_turn == turn || _queued.contains(turn));
     _writes = _writes
         .then((_) async {
-          if (current()) await _ensureStarted();
+          if (!current()) return;
+          await _ensureStarted();
+          while (current() && _pendingChangeCount > 0) {
+            final pending = _changes;
+            await pending;
+            if (identical(pending, _changes)) break;
+          }
+          if (!current()) return;
+          if (_modelRefused && (_onPlugin || _isOnPluginRelay)) {
+            throw ClaudeUnavailable(
+              'Failed to switch model before sending.',
+              detail:
+                  _modelRefusedMessage ??
+                  'Re-select the model and retry sending your message.',
+            );
+          }
         })
         .then((_) {
           if (!current()) return;
@@ -1371,7 +1464,9 @@ class ClaudeCodeKernel
         })
         .catchError((Object error) {
           if (!current()) return;
-          if (_transport == null) _holdPendingQueue();
+          if (_transport == null || (_modelRefused && (_onPlugin || _isOnPluginRelay))) {
+            _holdPendingQueue();
+          }
           if (_turn == turn) {
             if (_transport == null &&
                 _turnKernels.isNotEmpty &&
@@ -3861,7 +3956,11 @@ class ClaudeCodeKernel
     }
   }
 
+  bool get _isOnPluginRelay =>
+      parsePluginRoutedModelRef(_providers.remapLegacyModelRef(_model)) != null;
+
   PluginQuotaSnapshot? get _pluginQuotaSnapshot {
+    if (_isOnPluginRelay) return null;
     final plugin = _plugin;
     if (plugin == null) return null;
     return KernelPluginManager.current?.quotaOf(plugin.record.id);
@@ -3874,6 +3973,7 @@ class ClaudeCodeKernel
   }
 
   LimitsState get _currentPluginLimitsState {
+    if (_isOnPluginRelay) return LimitsState.idle;
     final plugin = _plugin;
     final manager = KernelPluginManager.current;
     if (plugin == null || manager == null) return LimitsState.idle;
@@ -3891,13 +3991,14 @@ class ClaudeCodeKernel
   }
 
   void _pluginQuotaChanged() {
-    if (_disposed || !_onPlugin) return;
+    if (_disposed || !_onPlugin || _isOnPluginRelay) return;
     _reportStats();
   }
 
   @override
-  List<RateLimitWindow> get accountLimits =>
-      _onPlugin ? _currentPluginLimits : _limits;
+  List<RateLimitWindow> get accountLimits => _isOnPluginRelay
+      ? const []
+      : (_onPlugin ? _currentPluginLimits : _limits);
 
   @override
   String? get usageAccount {
@@ -3932,6 +4033,7 @@ class ClaudeCodeKernel
 
   @override
   Future<void> refreshUsage({bool force = false}) {
+    if (_isOnPluginRelay) return Future.value();
     if (_plugin case final plugin?) {
       if (!plugin.record.manifest.capabilities.contains(
         KernelCapability.quota,
@@ -4984,34 +5086,66 @@ class ClaudeCodeKernel
     emitInfoChanged();
     if (!_running) return;
     final control = _control!;
-    _changes = _changes.then((_) async {
-      for (final (subtype, fields) in requests) {
-        try {
-          await control.request(subtype, fields);
-          if (subtype == 'set_model' && identical(control, _control)) {
-            _modelRefused = false;
+    if (requests.isEmpty) {
+      final gen = _changeGen;
+      unawaited(
+        _changes.then((_) async {
+          if (!identical(control, _control) || gen != _changeGen) return;
+          _refreshApplied();
+          await _refreshContext(completed: _onPlugin);
+        }),
+      );
+      return;
+    }
+    final gen = ++_changeGen;
+    _pendingChangeCount++;
+    final applied = _changes
+        .then((_) async {
+          for (final (subtype, fields) in requests) {
+            if (!identical(control, _control) || gen != _changeGen) return;
+            try {
+              await control.request(subtype, fields);
+              if (subtype == 'set_model' &&
+                  identical(control, _control) &&
+                  gen == _changeGen) {
+                _modelRefused = false;
+                _modelRefusedMessage = null;
+              }
+            } on Object catch (error) {
+              // Refused: what is in effect, asked for next, says so. A model
+              // refused (not in the `availableModels` it started with, or its
+              // check request failed) stays the one before: the next message
+              // starts it again on the one picked (see _applyWindow).
+              if (subtype == 'set_model' &&
+                  identical(control, _control) &&
+                  gen == _changeGen) {
+                _modelRefused = true;
+                _modelRefusedMessage = '$error';
+              }
+            }
           }
-        } on Object {
-          // Refused: what is in effect, asked for next, says so. A model
-          // refused (not in the `availableModels` it started with, or its
-          // check request failed) stays the one before: the next message
-          // starts it again on the one picked (see _applyWindow).
-          if (subtype == 'set_model' && identical(control, _control)) {
-            _modelRefused = true;
-          }
-        }
-      }
-      if (!identical(control, _control)) return;
-      _refreshApplied();
-      await _refreshContext(completed: _onPlugin);
-    });
+        })
+        .whenComplete(() {
+          _pendingChangeCount--;
+        });
+    _changes = applied;
+    unawaited(
+      applied.then((_) async {
+        if (!identical(control, _control) || gen != _changeGen) return;
+        _refreshApplied();
+        await _refreshContext(completed: _onPlugin);
+      }),
+    );
   }
 
   Future<void> _changes = Future.value();
+  int _changeGen = 0;
+  int _pendingChangeCount = 0;
 
   /// The CLI refused the model last picked (`set_model`): it is on the one
   /// before until started again.
   bool _modelRefused = false;
+  String? _modelRefusedMessage;
 
   /// Asks the CLI for the model and effort in effect.
   void _refreshApplied() {
@@ -5116,6 +5250,31 @@ class ClaudeCodeKernel
     return (record: record, modelId: parsed.modelId);
   }
 
+  ({InstalledPluginRecord record, ModelProvider provider, ProviderModel model})?
+  _resolvePluginRelay(String? ref) {
+    if (RemoteLocation.isRemote(_cwd)) return null;
+    final normalized = _providers.remapLegacyModelRef(ref);
+    final routed = parsePluginRoutedModelRef(normalized);
+    if (routed == null) return null;
+    final record = KernelPluginManager.current?.installedById(routed.pluginId);
+    if (record == null ||
+        !record.enabled ||
+        !_pluginOffered(record) ||
+        !record.isTrustedCodexRelay) {
+      return null;
+    }
+    final resolved = _providers.resolveCodexRelayModel(
+      routed.providerId,
+      routed.modelId,
+    );
+    if (resolved == null) return null;
+    return (
+      record: record,
+      provider: resolved.provider,
+      model: resolved.model,
+    );
+  }
+
   ({InstalledPluginRecord record, String modelId})? get _plugin =>
       _resolvePlugin(_model);
 
@@ -5127,9 +5286,17 @@ class ClaudeCodeKernel
     final first = manager.enabledPlugins.where(_pluginOffered).firstOrNull;
     if (first == null) return null;
     final cached = manager.cachedModelsOf(first.id);
-    return cached.isEmpty
-        ? pluginModelRef(first.id)
-        : pluginModelRef(first.id, cached.first.id);
+    if (cached.isNotEmpty) return pluginModelRef(first.id, cached.first.id);
+    if (first.isTrustedCodexRelay && !RemoteLocation.isRemote(_cwd)) {
+      final relay = _providers.codexRelayProviders.firstOrNull;
+      if (relay != null) {
+        final model = _providers.codexRelayModelsOf(relay).firstOrNull;
+        if (model != null) {
+          return pluginRoutedModelRef(first.id, relay.id, model.id);
+        }
+      }
+    }
+    return pluginModelRef(first.id);
   }
 
   static String _pluginLabel(String pluginId) =>
@@ -5137,6 +5304,26 @@ class ClaudeCodeKernel
       pluginId;
 
   List<KernelOption> _pluginEffortOptions(String pluginId, String modelId) {
+    if (_resolvePluginRelay(pluginModelRef(pluginId, modelId))
+        case (:final model, record: _, provider: _)) {
+      return [
+        for (final level in model.effortLevels)
+          if (level != 'none')
+            KernelOption(
+              level,
+              effortLabel(level),
+              Icons.speed_rounded,
+              switch (level) {
+                'low' => 'Fastest, least thinking',
+                'medium' => 'Balanced',
+                'high' => 'Thinks more',
+                'xhigh' => 'Thinks a lot more',
+                'max' => 'Most thinking, this session only',
+                _ => '',
+              },
+            ),
+      ];
+    }
     final efforts = KernelPluginManager.current?.cachedEffortsOf(pluginId);
     if (efforts == null || efforts.isEmpty) return const [];
     return efforts[modelId] ?? efforts['*'] ?? const [];
@@ -5151,6 +5338,18 @@ class ClaudeCodeKernel
   }
 
   List<KernelOption> _pluginContextOptions(String pluginId, String modelId) {
+    if (_resolvePluginRelay(pluginModelRef(pluginId, modelId))
+        case (:final model, record: _, provider: _)) {
+      return [
+        for (final tokens in model.contextOptions)
+          KernelOption(
+            '$tokens',
+            formatTokens(tokens),
+            Icons.notes_rounded,
+            '',
+          ),
+      ];
+    }
     final contexts = KernelPluginManager.current?.cachedContextsOf(pluginId);
     if (contexts == null || contexts.isEmpty) return const [];
     return contexts[modelId] ?? contexts['*'] ?? const [];
@@ -5161,6 +5360,11 @@ class ClaudeCodeKernel
     if (options.isEmpty) return null;
     final picked = _pickedPluginContexts[pluginModelRef(pluginId, modelId)];
     if (picked != null && options.any((o) => o.id == picked)) return picked;
+    if (_resolvePluginRelay(pluginModelRef(pluginId, modelId))
+        case (:final model, record: _, provider: _)) {
+      final initial = '${model.initialContext}';
+      if (options.any((o) => o.id == initial)) return initial;
+    }
     return options.first.id;
   }
 
@@ -5180,6 +5384,12 @@ class ClaudeCodeKernel
   }
 
   List<KernelOption> _pluginFastOptions(String pluginId, String modelId) {
+    if (_resolvePluginRelay(pluginModelRef(pluginId, modelId))
+        case (:final provider, :final model, record: _)) {
+      return provider.supportsFast(model)
+          ? const [KernelOption('fast', 'Fast', Icons.bolt_rounded, '')]
+          : const [];
+    }
     final fast = KernelPluginManager.current?.cachedFastOf(pluginId);
     if (fast == null || fast.isEmpty) return const [];
     if (fast.containsKey(modelId)) return fast[modelId]!;
@@ -5230,6 +5440,14 @@ class ClaudeCodeKernel
       final canonical =
           KernelPluginManager.current?.findByKernelId(ref.pluginId)?.id ??
           ref.pluginId;
+      if (parsePluginRoutedModelRef(normalized) case final routed?) {
+        final resolved = _resolvePluginRelay(normalized);
+        if (resolved == null) {
+          return 'plugin:$canonical:provider:${routed.providerId}|unavailable';
+        }
+        return 'plugin:$canonical:provider:${resolved.provider.id}|'
+            '${resolved.provider.launchFingerprint}';
+      }
       return 'plugin:$canonical';
     }
     return switch (_resolveCustom(normalized)) {
@@ -5273,13 +5491,18 @@ class ClaudeCodeKernel
     _syncContextWindow();
     // Failed for want of a model, it starts on the first one added.
     if (_health.noModel && _model != null) restart();
-    // Started on a model removed since: let go (once idle), for the next
-    // message to start one on the model now picked.
-    if (_transport != null &&
-        _launchedModel != null &&
-        _resolveCustom(_launchedModel) == null) {
-      _launchedModel = null;
-      release();
+    // Started on a model removed or changed since: let go (once idle), for the
+    // next message to start one on the model now picked.
+    if (_transport != null && _launchedModel != null) {
+      final isRouted = parsePluginRoutedModelRef(_launchedModel) != null;
+      final stale = isRouted
+          ? (_resolvePluginRelay(_launchedModel) == null ||
+                _providerKeyOf(_launchedModel) != _launchedProvider)
+          : _resolveCustom(_launchedModel) == null;
+      if (stale) {
+        _launchedModel = null;
+        release();
+      }
     }
   }
 
@@ -5340,20 +5563,19 @@ class ClaudeCodeKernel
               : null);
       _model = id;
       if (sameProvider) {
+        final routedTarget = parsePluginRoutedModelRef(id);
+        final wireModel = routedTarget != null
+            ? routedTarget.modelId
+            : (targetPlugin.modelId == pluginDefaultModelId
+                  ? 'default'
+                  : targetPlugin.modelId);
         final flagSettings = <String, Object?>{
           'effortLevel': ?nextEffort,
           'contextSize': ?nextContext,
           'fast': ?nextFast,
         };
         _change([
-          (
-            'set_model',
-            {
-              'model': targetPlugin.modelId == pluginDefaultModelId
-                  ? 'default'
-                  : targetPlugin.modelId,
-            },
-          ),
+          ('set_model', {'model': wireModel}),
           if (flagSettings.isNotEmpty)
             ('apply_flag_settings', {'settings': flagSettings}),
         ]);
@@ -5662,6 +5884,9 @@ class ClaudeCodeKernel
     final manager = KernelPluginManager.current;
     if (manager == null) return const [];
     final selectedRef = parsePluginModelRef(_model);
+    final selectedRouted = parsePluginRoutedModelRef(_model);
+    final isRemote = RemoteLocation.isRemote(_cwd);
+    final displayNames = ModelDisplayNamesSetting.current();
     final options = <KernelOption>[];
     for (final plugin in manager.enabledPlugins) {
       if (!_pluginOffered(plugin)) continue;
@@ -5675,6 +5900,10 @@ class ClaudeCodeKernel
         iconBuilder: iconBuilder,
       );
       final cached = manager.cachedModelsOf(plugin.id);
+      final relayProviders =
+          (plugin.isTrustedCodexRelay && !isRemote)
+          ? _providers.codexRelayProviders
+          : const <ModelProvider>[];
       var sawSelected = false;
       if (cached.isEmpty) {
         final ref = pluginModelRef(plugin.id);
@@ -5693,7 +5922,6 @@ class ClaudeCodeKernel
           ),
         );
       } else {
-        final displayNames = ModelDisplayNamesSetting.current();
         final pluginLabels = resolveModelOptionLabels([
           for (final m in cached)
             (id: pluginModelRef(plugin.id, m.id), rawId: m.id, label: m.label),
@@ -5722,25 +5950,91 @@ class ClaudeCodeKernel
           );
         }
       }
+      for (final provider in relayProviders) {
+        final relayModels = _providers.codexRelayModelsOf(provider);
+        if (relayModels.isEmpty) continue;
+        final providerGroup = KernelOptionGroup(
+          pluginProviderGroupId(plugin.id, provider.id),
+          provider.name,
+          warning: _providers.error(provider.id),
+          iconBuilder: _providerIcon(provider.id),
+        );
+        final labels = resolveProviderModelLabels(
+          provider,
+          overrides: displayNames,
+        );
+        for (final info in relayModels) {
+          final ref = pluginRoutedModelRef(plugin.id, provider.id, info.id);
+          final providerModelKey = modelRef(provider.id, info.id);
+          if (selectedRef?.pluginId == plugin.id &&
+              selectedRef?.modelId == providerModelKey) {
+            sawSelected = true;
+          }
+          options.add(
+            KernelOption(
+              ref,
+              resolveModelDisplayName(
+                ref,
+                labels[providerModelKey] ?? info.displayName,
+                overrides: displayNames,
+              ),
+              Icons.hub_outlined,
+              [
+                info.id,
+                if (info.contextWindow case final tokens?) formatTokens(tokens),
+              ].join(' · '),
+              iconBuilder: _modelIcon(provider.id, info.id),
+              group: providerGroup,
+            ),
+          );
+        }
+      }
       if (selectedRef != null &&
           selectedRef.pluginId == plugin.id &&
           !sawSelected) {
-        final ref = pluginModelRef(plugin.id, selectedRef.modelId);
-        options.add(
-          KernelOption(
-            ref,
-            resolveModelDisplayName(
+        if (selectedRouted != null) {
+          final ref = pluginRoutedModelRef(
+            plugin.id,
+            selectedRouted.providerId,
+            selectedRouted.modelId,
+          );
+          final provider = _providers.provider(selectedRouted.providerId);
+          options.add(
+            KernelOption(
               ref,
-              selectedRef.modelId == pluginDefaultModelId
-                  ? 'Default'
-                  : selectedRef.modelId,
+              selectedRouted.modelId,
+              Icons.hub_outlined,
+              isRemote ? 'Local only' : 'Unavailable',
+              caution: true,
+              iconBuilder: _modelIcon(
+                selectedRouted.providerId,
+                selectedRouted.modelId,
+              ),
+              group: KernelOptionGroup(
+                pluginProviderGroupId(plugin.id, selectedRouted.providerId),
+                provider?.name ?? selectedRouted.providerId,
+                iconBuilder: _providerIcon(selectedRouted.providerId),
+              ),
             ),
-            Icons.hub_outlined,
-            '',
-            iconBuilder: iconBuilder,
-            group: group,
-          ),
-        );
+          );
+        } else {
+          final ref = pluginModelRef(plugin.id, selectedRef.modelId);
+          options.add(
+            KernelOption(
+              ref,
+              resolveModelDisplayName(
+                ref,
+                selectedRef.modelId == pluginDefaultModelId
+                    ? 'Default'
+                    : selectedRef.modelId,
+              ),
+              Icons.hub_outlined,
+              '',
+              iconBuilder: iconBuilder,
+              group: group,
+            ),
+          );
+        }
       }
     }
     return options;

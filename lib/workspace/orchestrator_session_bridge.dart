@@ -282,7 +282,11 @@ abstract class OrchestratorSessionBridge {
   /// Selects [agentId] + [modelId] (+ optional [effort]) on [session], strictly
   /// preferring `@plugin:<agentId>/<modelId>` when [agentId] targets a plugin
   /// so same-named `@provider/` models never hijack plugin workers.
-  void selectModelForAgent(
+  ///
+  /// Returns `false` when an explicit Codex relay model was requested but could
+  /// not be matched so the caller can abort instead of dispatching on another
+  /// route.
+  bool selectModelForAgent(
     ChatSession session,
     String agentId,
     String? modelId, {
@@ -293,5 +297,6 @@ abstract class OrchestratorSessionBridge {
       modelId: modelId,
       effortId: effort,
     );
+    return true;
   }
 }

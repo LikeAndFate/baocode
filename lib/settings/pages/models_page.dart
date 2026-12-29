@@ -14,8 +14,10 @@ import '../../ide/ide_menu.dart';
 import '../../icons/brand_logos.dart';
 import '../../icons/project_icon.dart';
 import '../../icons/project_icon_picker.dart';
+import '../../kernel/agent_kernel.dart' show KernelCapability;
 import '../../kernel/claude_code/claude_settings_guard.dart';
 import '../../kernel/claude_code/claude_haiku.dart';
+import '../../kernel/plugins/kernel_plugin_manager.dart';
 import '../../l10n/l10n.dart';
 import '../../models/claude_resets.dart';
 import '../../models/claude_resets_io.dart';
@@ -27,7 +29,11 @@ import '../../models/featured_upstreams.dart';
 import '../../models/magpie.dart';
 import '../../models/magpie_follow.dart';
 import '../../models/model_display_name.dart'
-    show ModelDisplayNamesSetting, resolvedProviderModelLabel;
+    show
+        ModelDisplayNamesSetting,
+        resolveModelDisplayName,
+        resolveModelOptionLabels,
+        resolvedProviderModelLabel;
 import '../../models/model_icons.dart';
 import '../../models/model_provider.dart';
 import '../../models/model_providers.dart';
@@ -256,40 +262,336 @@ class _ModelsSettingsPageState extends State<ModelsSettingsPage> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([
-      _providers,
-      _magpie,
-      _claudeSettingsGuard,
-      ?ModelDisplayNamesSetting.changes,
-    ]),
-    builder: (context, _) {
-      final open = _providers.provider(_open);
-      if (open != null) {
-        return ProviderSettingsPage(
-          key: ValueKey(open.id),
-          providers: _providers,
-          provider: open,
-          listModels: widget.listModels,
-          testModel: widget.testModel,
-          codex: widget.codex ?? codexService,
-          workspace: widget.workspace,
-          magpie: _magpie,
-          onBack: () => setState(() => _open = null),
-          onOpen: (id) => setState(() => _open = id),
-        );
-      }
-      return _list(context);
-    },
+    listenable: KernelPluginManager.currentChanges,
+    builder: (context, _) => ListenableBuilder(
+      listenable: Listenable.merge([
+        _providers,
+        _magpie,
+        _claudeSettingsGuard,
+        ?ModelDisplayNamesSetting.changes,
+        ?KernelPluginManager.current,
+      ]),
+      builder: (context, _) {
+        final open = _providers.provider(_open);
+        if (open != null) {
+          return ProviderSettingsPage(
+            key: ValueKey(open.id),
+            providers: _providers,
+            provider: open,
+            listModels: widget.listModels,
+            testModel: widget.testModel,
+            codex: widget.codex ?? codexService,
+            workspace: widget.workspace,
+            magpie: _magpie,
+            onBack: () => setState(() => _open = null),
+            onOpen: (id) => setState(() => _open = id),
+          );
+        }
+        return _list(context);
+      },
+    ),
   );
 
   String _defaultName(BuildContext context, String? value) {
     final l10n = context.l10n;
     if (value == null) return l10n.modelsDefaultLast;
+    if (parsePluginModelRef(value) != null) {
+      return pluginModelDisplayName(value, providers: _providers) ?? value;
+    }
     if (_providers.resolve(value) case (final provider, final model)) {
       return '${provider.name} · ${resolvedProviderModelLabel(provider, model)}';
     }
     if (value == 'default') return l10n.modelsBuiltinDefault;
     return value;
+  }
+
+  String _cliDefaultModelName(
+    BuildContext context,
+    String cliId,
+    String? value,
+  ) {
+    final l10n = context.l10n;
+    if (value == null) return l10n.modelsDefaultForCliLast;
+    if (cliId != builtinProviderId) {
+      if (parsePluginRoutedModelRef(value) case final routed?) {
+        if (_providers.resolveCodexRelayModel(
+              routed.providerId,
+              routed.modelId,
+            )
+            case (:final provider, :final model)) {
+          return '${provider.name} · '
+              '${resolvedProviderModelLabel(provider, model)}';
+        }
+        final providerName =
+            _providers.provider(routed.providerId)?.name ?? routed.providerId;
+        return '$providerName · ${routed.modelId}';
+      }
+      if (parsePluginModelRef(value) case final ref?) {
+        if (ref.modelId == pluginDefaultModelId) {
+          return l10n.modelPickerDefaultModel;
+        }
+        final plugins = KernelPluginManager.current;
+        final cached = plugins?.cachedModelsOf(cliId);
+        final rawLabel = cached
+            ?.where((m) => m.id == ref.modelId)
+            .map((m) => m.label)
+            .firstOrNull;
+        return resolveModelDisplayName(value, rawLabel ?? ref.modelId);
+      }
+    }
+    return _defaultName(context, value);
+  }
+
+  List<Widget> _defaultRows(BuildContext context) {
+    final l10n = context.l10n;
+    final locale =
+        Localizations.maybeLocaleOf(context)?.toLanguageTag() ?? 'en';
+    final plugins = KernelPluginManager.current;
+    final selectablePlugins = [
+      for (final plugin in plugins?.enabledPlugins ?? const <InstalledPluginRecord>[])
+        if (plugin.manifest.capabilities.contains(KernelCapability.model))
+          plugin,
+    ];
+    if (selectablePlugins.isEmpty) {
+      final current = _providers.defaultModel;
+      final shown = _defaultName(context, current);
+      return [
+        SettingsRow(
+          label: l10n.modelsDefault,
+          description: l10n.modelsDefaultDescription,
+          trailing: SettingsDropdown(
+            current: shown,
+            semanticLabel: l10n.modelsChoiceLabel(l10n.modelsDefault, shown),
+            entries: () => [
+              IdeMenuAction(
+                l10n.modelsDefaultLast,
+                checked: current == null,
+                onSelected: () => unawaited(_providers.setDefaultModel(null)),
+              ),
+              const IdeMenuSeparator(),
+              if (_providers.builtinOffered)
+                IdeMenuAction(
+                  l10n.modelsBuiltinDefault,
+                  checked: current == 'default',
+                  onSelected: () =>
+                      unawaited(_providers.setDefaultModel('default')),
+                ),
+              for (final provider in _providers.enabled)
+                IdeMenuAction(
+                  provider.name,
+                  checked: parseModelRef(current)?.provider == provider.id,
+                  submenu: [
+                    for (final model in provider.enabledModels)
+                      IdeMenuAction(
+                        resolvedProviderModelLabel(provider, model),
+                        checked: current == modelRef(provider.id, model.id),
+                        onSelected: () => unawaited(
+                          _providers.setDefaultModel(
+                            modelRef(provider.id, model.id),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ];
+    }
+
+    final currentCli = _providers.defaultCli;
+    final cliShown = switch (currentCli) {
+      null => l10n.modelsDefaultCliLast,
+      builtinProviderId => 'Claude Code',
+      final id =>
+        selectablePlugins
+                .where((p) => p.id == id)
+                .firstOrNull
+                ?.manifest
+                .labelFor(locale) ??
+            id,
+    };
+
+    final claudeCurrent = _providers.defaultModelForCli(builtinProviderId);
+    final claudeShown = _cliDefaultModelName(
+      context,
+      builtinProviderId,
+      claudeCurrent,
+    );
+
+    return [
+      SettingsRow(
+        label: l10n.modelsDefaultCli,
+        description: l10n.modelsDefaultCliDescription,
+        trailing: SettingsDropdown(
+          current: cliShown,
+          semanticLabel: l10n.modelsChoiceLabel(
+            l10n.modelsDefaultCli,
+            cliShown,
+          ),
+          entries: () => [
+            IdeMenuAction(
+              l10n.modelsDefaultCliLast,
+              checked: currentCli == null,
+              onSelected: () => unawaited(_providers.setDefaultCli(null)),
+            ),
+            const IdeMenuSeparator(),
+            IdeMenuAction(
+              'Claude Code',
+              checked: currentCli == builtinProviderId,
+              onSelected: () =>
+                  unawaited(_providers.setDefaultCli(builtinProviderId)),
+            ),
+            for (final plugin in selectablePlugins)
+              IdeMenuAction(
+                plugin.manifest.labelFor(locale),
+                checked: currentCli == plugin.id,
+                onSelected: () =>
+                    unawaited(_providers.setDefaultCli(plugin.id)),
+              ),
+          ],
+        ),
+      ),
+      SettingsRow(
+        label: l10n.modelsDefaultForCli('Claude Code'),
+        trailing: SettingsDropdown(
+          current: claudeShown,
+          semanticLabel: l10n.modelsChoiceLabel(
+            l10n.modelsDefaultForCli('Claude Code'),
+            claudeShown,
+          ),
+          entries: () => [
+            IdeMenuAction(
+              l10n.modelsDefaultForCliLast,
+              checked: claudeCurrent == null,
+              onSelected: () => unawaited(
+                _providers.setDefaultModelForCli(builtinProviderId, null),
+              ),
+            ),
+            const IdeMenuSeparator(),
+            if (_providers.builtinOffered)
+              IdeMenuAction(
+                l10n.modelsBuiltinDefault,
+                checked: claudeCurrent == 'default',
+                onSelected: () => unawaited(
+                  _providers.setDefaultModelForCli(
+                    builtinProviderId,
+                    'default',
+                  ),
+                ),
+              ),
+            for (final provider in _providers.enabled)
+              IdeMenuAction(
+                provider.name,
+                checked: parseModelRef(claudeCurrent)?.provider == provider.id,
+                submenu: [
+                  for (final model in provider.enabledModels)
+                    IdeMenuAction(
+                      resolvedProviderModelLabel(provider, model),
+                      checked: claudeCurrent == modelRef(provider.id, model.id),
+                      onSelected: () => unawaited(
+                        _providers.setDefaultModelForCli(
+                          builtinProviderId,
+                          modelRef(provider.id, model.id),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        ),
+      ),
+      for (final plugin in selectablePlugins)
+        _pluginDefaultRow(context, plugins!, plugin, locale),
+    ];
+  }
+
+  Widget _pluginDefaultRow(
+    BuildContext context,
+    KernelPluginManager plugins,
+    InstalledPluginRecord plugin,
+    String locale,
+  ) {
+    final l10n = context.l10n;
+    final pluginLabel = plugin.manifest.labelFor(locale);
+    final current = _providers.defaultModelForCli(plugin.id);
+    final shown = _cliDefaultModelName(context, plugin.id, current);
+    final cached = plugins.cachedModelsOf(plugin.id);
+    final relayProviders = plugin.isTrustedCodexRelay
+        ? _providers.codexRelayProviders
+        : const <ModelProvider>[];
+    final cachedLabels = resolveModelOptionLabels([
+      for (final m in cached)
+        (id: pluginModelRef(plugin.id, m.id), rawId: m.id, label: m.label),
+    ]);
+    return SettingsRow(
+      label: l10n.modelsDefaultForCli(pluginLabel),
+      trailing: SettingsDropdown(
+        current: shown,
+        semanticLabel: l10n.modelsChoiceLabel(
+          l10n.modelsDefaultForCli(pluginLabel),
+          shown,
+        ),
+        entries: () => [
+          IdeMenuAction(
+            l10n.modelsDefaultForCliLast,
+            checked: current == null,
+            onSelected: () =>
+                unawaited(_providers.setDefaultModelForCli(plugin.id, null)),
+          ),
+          const IdeMenuSeparator(),
+          if (cached.isEmpty)
+            IdeMenuAction(
+              l10n.modelPickerDefaultModel,
+              checked: current == pluginModelRef(plugin.id),
+              onSelected: () => unawaited(
+                _providers.setDefaultModelForCli(
+                  plugin.id,
+                  pluginModelRef(plugin.id),
+                ),
+              ),
+            )
+          else
+            for (final model in cached)
+              IdeMenuAction(
+                cachedLabels[pluginModelRef(plugin.id, model.id)] ??
+                    resolveModelDisplayName(
+                      pluginModelRef(plugin.id, model.id),
+                      model.label,
+                    ),
+                checked: current == pluginModelRef(plugin.id, model.id),
+                onSelected: () => unawaited(
+                  _providers.setDefaultModelForCli(
+                    plugin.id,
+                    pluginModelRef(plugin.id, model.id),
+                  ),
+                ),
+              ),
+          if (relayProviders.isNotEmpty) const IdeMenuSeparator(),
+          for (final provider in relayProviders)
+            IdeMenuAction(
+              provider.name,
+              checked:
+                  parsePluginRoutedModelRef(current)?.providerId == provider.id,
+              submenu: [
+                for (final model in _providers.codexRelayModelsOf(provider))
+                  IdeMenuAction(
+                    resolvedProviderModelLabel(provider, model),
+                    checked:
+                        current ==
+                        pluginRoutedModelRef(plugin.id, provider.id, model.id),
+                    onSelected: () => unawaited(
+                      _providers.setDefaultModelForCli(
+                        plugin.id,
+                        pluginRoutedModelRef(plugin.id, provider.id, model.id),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
   }
 
   String _auxiliaryName(BuildContext context, String? value) {
@@ -431,8 +733,6 @@ class _ModelsSettingsPageState extends State<ModelsSettingsPage> {
           ];
     // Known not to answer; not before it is asked.
     final magpieDown = _magpie.status?.running == false;
-    final current = _providers.defaultModel;
-    final shown = _defaultName(context, current);
     return SettingsPage(
       title: l10n.modelsTitle,
       lead: FeaturedUpstreamsStrip(
@@ -443,50 +743,7 @@ class _ModelsSettingsPageState extends State<ModelsSettingsPage> {
       children: [
         SettingsCard(
           children: [
-            SettingsRow(
-              label: l10n.modelsDefault,
-              description: l10n.modelsDefaultDescription,
-              trailing: SettingsDropdown(
-                current: shown,
-                semanticLabel: l10n.modelsChoiceLabel(
-                  l10n.modelsDefault,
-                  shown,
-                ),
-                entries: () => [
-                  IdeMenuAction(
-                    l10n.modelsDefaultLast,
-                    checked: current == null,
-                    onSelected: () =>
-                        unawaited(_providers.setDefaultModel(null)),
-                  ),
-                  const IdeMenuSeparator(),
-                  if (_providers.builtinOffered)
-                    IdeMenuAction(
-                      l10n.modelsBuiltinDefault,
-                      checked: current == 'default',
-                      onSelected: () =>
-                          unawaited(_providers.setDefaultModel('default')),
-                    ),
-                  for (final provider in _providers.enabled)
-                    IdeMenuAction(
-                      provider.name,
-                      checked: parseModelRef(current)?.provider == provider.id,
-                      submenu: [
-                        for (final model in provider.enabledModels)
-                          IdeMenuAction(
-                            resolvedProviderModelLabel(provider, model),
-                            checked: current == modelRef(provider.id, model.id),
-                            onSelected: () => unawaited(
-                              _providers.setDefaultModel(
-                                modelRef(provider.id, model.id),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                ],
-              ),
-            ),
+            ..._defaultRows(context),
             _auxiliaryRow(context),
             _imageRow(context),
             _displayNamesRow(context),

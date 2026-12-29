@@ -1080,6 +1080,15 @@ export interface DownloadAssetOptions {
   allowedPrefixes?: string[];
 }
 
+export interface PluginProviderRoute {
+  providerId: string;
+  providerName?: string;
+  baseUrl: string;
+  apiKey: string;
+  wireApi: "responses";
+  noProxy?: string;
+}
+
 export interface AuxiliaryPromptParams {
   prompt: string;
   systemPrompt?: string;
@@ -1087,6 +1096,7 @@ export interface AuxiliaryPromptParams {
   effort?: string;
   maxTokens?: number;
   cwd?: string;
+  providerRoute?: PluginProviderRoute;
 }
 
 export interface CredentialSyncResult {
@@ -1228,6 +1238,8 @@ export interface KernelSessionContext {
   model?: string;
   /** Account id selected for this session when multi-account is enabled. */
   accountId?: string;
+  /** Optional local ModelProxy relay route (mutually exclusive with accountId). */
+  providerRoute?: PluginProviderRoute;
   /** Shared BaoCode `SessionStore` session identifier. */
   sessionId?: string;
   handoffDir?: string;
@@ -1296,6 +1308,7 @@ export interface KernelSession {
 
 export interface InitializeResult {
   capabilities?: KernelCapability[];
+  modelRouting?: string[];
   descriptorOverrides?: {
     label?: LocalizedText;
     description?: LocalizedText;
@@ -1358,6 +1371,7 @@ export interface KernelAccountsHandler {
 
 export interface KernelDefinition {
   capabilities?: KernelCapability[];
+  modelRouting?: string[];
   accounts?: KernelAccountsHandler;
   initialize?(
     ctx: KernelHostContext,

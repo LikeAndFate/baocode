@@ -26,6 +26,8 @@ import 'package:bao_remote/local.dart'
 import 'package:path/path.dart' as p;
 
 import '../../chat/chat_models.dart';
+import '../../models/model_runtime.dart'
+    show revokeCodexProxyGrant, updateCodexProxyGrantSession;
 import '../agent_kernel.dart';
 import '../claude_code/claude_code_translator.dart' show ClaudeTranslator;
 import '../claude_code/claude_code_transport.dart';
@@ -320,6 +322,9 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
          ...McpBridge.deniedRulesFromSettings(launch.settings),
          ...launch.switches.denyRules,
        } {
+    if (launch.codexGrantId case final grantId? when grantId.isNotEmpty) {
+      updateCodexProxyGrantSession(grantId, sessionId: _store.sessionId);
+    }
     if (remoteWorkspace != null) {
       _remoteMcpHandler = remoteWorkspace.attachMcp(
         RemoteWorkspaceHostCallbacks(
@@ -451,11 +456,13 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
     }
     final indexDir = ClaudeStorage.indexCacheDir;
     final legacyIds = List<String>.of(legacyKernelIds);
+    final expectedRouteKey = launch.pluginRouteKey;
     final sync = await Isolate.run(
       () => _readLatestSyncMarker(
         file,
         pluginId: pluginId,
         legacyKernelIds: legacyIds,
+        expectedRouteKey: expectedRouteKey,
         indexDir: indexDir,
       ),
     );
@@ -522,6 +529,11 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
 
   bool _matchesKernelId(Object? id) =>
       id == pluginId || (id is String && legacyKernelIds.contains(id));
+
+  bool _matchesRouteKey(Object? raw) {
+    final entryRoute = raw is String && raw.isNotEmpty ? raw : null;
+    return entryRoute == launch.pluginRouteKey;
+  }
 
   final StreamController<Map<String, Object?>> _out =
       StreamController.broadcast();
@@ -628,6 +640,11 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
     bool applyEntry(Map<Object?, Object?> entry) {
       final type = entry['type'];
       if (type == syncType && _matchesKernelId(entry['kernelId'])) {
+        if (!_matchesRouteKey(entry['routeKey'])) {
+          _remoteSessionId = null;
+          _syncedUuid = null;
+          return true;
+        }
         final remote = entry['remoteSessionId'];
         if (remote is! String || remote.isEmpty) {
           // Without a resumable remote session id, the next plugin instance
@@ -642,6 +659,11 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         return true;
       }
       if (_acceptsLegacyAgySession && type == legacyAgySyncType) {
+        if (launch.pluginRouteKey != null) {
+          _remoteSessionId = null;
+          _syncedUuid = null;
+          return true;
+        }
         final remote = entry['agySessionId'];
         if (remote is! String || remote.isEmpty) {
           _remoteSessionId = null;
@@ -828,14 +850,22 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         if (raw is String && raw.isNotEmpty && raw != pluginDefaultModelId) {
           _model = raw;
           final plugin = _plugin;
-          if (plugin case final SelectsModel s
+          if (plugin is PluginKernel &&
+              _hasCapability(plugin, KernelCapability.model)) {
+            try {
+              await plugin.selectModel(raw);
+            } on Object catch (error) {
+              if (!_closed) _refuse(id, '$error');
+              return;
+            }
+          } else if (plugin case final SelectsModel s
               when _hasCapability(plugin, KernelCapability.model)) {
             s.model.select(raw);
           }
         } else if (raw == pluginDefaultModelId || raw == null) {
           _model = null;
         }
-        _respond(id);
+        if (!_closed) _respond(id);
       case 'set_permission_mode':
         _respond(id, {'mode': _mode});
       case 'set_max_thinking_tokens':
@@ -1341,6 +1371,7 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         _store.note({
           'type': syncType,
           'kernelId': pluginId,
+          'routeKey': ?launch.pluginRouteKey,
           'remoteSessionId': _remoteSessionId,
           'syncedUuid': _syncedUuid,
         });
@@ -1353,6 +1384,7 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         _store.note({
           'type': syncType,
           'kernelId': pluginId,
+          'routeKey': ?launch.pluginRouteKey,
           'remoteSessionId': null,
           'syncedUuid': null,
         });
@@ -1698,16 +1730,18 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         });
       }
     }
-    if (plugin case final SelectsModel s) {
-      final models = s.model.options;
-      final efforts = _extractEfforts(plugin);
-      final contexts = _extractContexts(plugin);
-      final fast = _extractFast(plugin);
-      if (models.isNotEmpty ||
-          efforts.isNotEmpty ||
-          contexts.isNotEmpty ||
-          fast.isNotEmpty) {
-        onModelsChanged?.call(models, efforts, contexts: contexts, fast: fast);
+    if (launch.pluginProviderRoute == null) {
+      if (plugin case final SelectsModel s) {
+        final models = s.model.options;
+        final efforts = _extractEfforts(plugin);
+        final contexts = _extractContexts(plugin);
+        final fast = _extractFast(plugin);
+        if (models.isNotEmpty ||
+            efforts.isNotEmpty ||
+            contexts.isNotEmpty ||
+            fast.isNotEmpty) {
+          onModelsChanged?.call(models, efforts, contexts: contexts, fast: fast);
+        }
       }
     }
     _syncPermissionMode();
@@ -3346,6 +3380,7 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
     'fast': ?_fast,
     'thinking': ?launch.thinking,
     'model': ?_model,
+    'providerRoute': ?launch.pluginProviderRoute,
   };
 
   Future<McpHttpServer?> _openMcpServer() {
@@ -3954,6 +3989,11 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
     _store.note(entry);
     final type = entry['type'];
     if (type == syncType && _matchesKernelId(entry['kernelId'])) {
+      if (!_matchesRouteKey(entry['routeKey'])) {
+        _remoteSessionId = null;
+        _syncedUuid = null;
+        return;
+      }
       final remote = entry['remoteSessionId'];
       if (remote is String && remote.isNotEmpty) {
         _remoteSessionId = remote;
@@ -3961,6 +4001,11 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
         _syncedUuid = synced is String && synced.isNotEmpty ? synced : null;
       }
     } else if (_acceptsLegacyAgySession && type == legacyAgySyncType) {
+      if (launch.pluginRouteKey != null) {
+        _remoteSessionId = null;
+        _syncedUuid = null;
+        return;
+      }
       final remote = entry['agySessionId'];
       if (remote is String && remote.isNotEmpty) {
         _remoteSessionId = remote;
@@ -5244,6 +5289,9 @@ class PluginClaudeTransport implements ClaudeCodeTransport {
   void close() {
     if (_closed) return;
     _closed = true;
+    if (launch.codexGrantId case final grantId? when grantId.isNotEmpty) {
+      revokeCodexProxyGrant(grantId);
+    }
     _queue.clear();
     _hostControlIds.clear();
     _pluginControlIds.clear();
@@ -5429,12 +5477,17 @@ class _EditWatchBridge implements EditWatch {
   String filePath, {
   required String pluginId,
   required List<String> legacyKernelIds,
+  String? expectedRouteKey,
   String? indexDir,
 }) {
   final acceptsLegacyAgy =
       pluginId == 'antigravity' || legacyKernelIds.contains('antigravity-acp');
   bool matchesKernel(Object? id) =>
       id == pluginId || (id is String && legacyKernelIds.contains(id));
+  bool matchesRoute(Object? raw) {
+    final entryRoute = raw is String && raw.isNotEmpty ? raw : null;
+    return entryRoute == expectedRouteKey;
+  }
 
   ({String? remoteSessionId, String? syncedUuid})? extract(
     Map<Object?, Object?> entry,
@@ -5442,6 +5495,9 @@ class _EditWatchBridge implements EditWatch {
     final type = entry['type'];
     if (type == PluginClaudeTransport.syncType &&
         matchesKernel(entry['kernelId'])) {
+      if (!matchesRoute(entry['routeKey'])) {
+        return const (remoteSessionId: null, syncedUuid: null);
+      }
       final remote = entry['remoteSessionId'];
       if (remote is! String || remote.isEmpty) {
         return const (remoteSessionId: null, syncedUuid: null);
@@ -5453,6 +5509,9 @@ class _EditWatchBridge implements EditWatch {
       );
     }
     if (acceptsLegacyAgy && type == PluginClaudeTransport.legacyAgySyncType) {
+      if (expectedRouteKey != null) {
+        return const (remoteSessionId: null, syncedUuid: null);
+      }
       final remote = entry['agySessionId'];
       if (remote is! String || remote.isEmpty) {
         return const (remoteSessionId: null, syncedUuid: null);

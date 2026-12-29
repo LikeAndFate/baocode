@@ -6784,6 +6784,26 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modelsDefaultLast => '上次所选';
 
   @override
+  String get modelsDefaultCli => '新会话默认 CLI';
+
+  @override
+  String get modelsDefaultCliDescription => '未设置时，新会话沿用上次使用的 CLI。';
+
+  @override
+  String get modelsDefaultCliLast => '上次使用';
+
+  @override
+  String modelsDefaultForCli(String cli) {
+    return '$cli 默认模型';
+  }
+
+  @override
+  String get modelsDefaultForCliLast => '该 CLI 上次所选';
+
+  @override
+  String get modelsDefaultBadge => '默认';
+
+  @override
   String modelsChoiceLabel(String label, String value) {
     return '$label：$value';
   }

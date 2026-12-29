@@ -697,4 +697,168 @@ describe("Codex integrated session", () => {
     expect(requests("turn/start")).toHaveLength(1);
     expect(requests("turn/start")[0].params.serviceTier).toBeUndefined();
   });
+
+  test("routes Codex CLI through BaoCode providerRoute with isolated CODEX_HOME, env token, and no OAuth or model/list", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-relay-test-"));
+    const script = join(dir, "fake-codex.ts");
+    const envDump = join(dir, "spawn-env.json");
+    const log = join(dir, "rpc.jsonl");
+    writeFileSync(
+      script,
+      [
+        'import { appendFileSync, writeFileSync } from "node:fs";',
+        'import { createInterface } from "node:readline";',
+        `writeFileSync(${JSON.stringify(envDump)}, JSON.stringify({`,
+        "  argv: process.argv.slice(2),",
+        "  CODEX_HOME: process.env.CODEX_HOME ?? null,",
+        "  BAOCODE_CODEX_PROXY_KEY: process.env.BAOCODE_CODEX_PROXY_KEY ?? null,",
+        "  OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,",
+        "  OPENAI_BASE_URL: process.env.OPENAI_BASE_URL ?? null,",
+        "  NO_PROXY: process.env.NO_PROXY ?? null,",
+        "  no_proxy: process.env.no_proxy ?? null,",
+        "}));",
+        'const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+        'let tid = "relay-thread-1";',
+        "for await (const line of createInterface({ input: process.stdin })) {",
+        "  const { method, params, id } = JSON.parse(line);",
+        `  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ method, params }) + "\\n");`,
+        "  if (id == null) continue;",
+        '  if (method === "initialize") send({ id, result: {} });',
+        '  else if (method === "thread/start") send({ id, result: { thread: { id: tid } } });',
+        '  else if (method === "turn/start") {',
+        '    const turnId = "t-" + Date.now();',
+        "    send({ id, result: { turn: { id: turnId } } });",
+        '    send({ method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });',
+        '    send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m1", text: "ok:" + params.model } } });',
+        '    send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });',
+        "  } else {",
+        "    send({ id, result: {} });",
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+    const bin = join(dir, "fake-codex");
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    const events: KernelEvent[] = [];
+    const states: KernelStatePatch[] = [];
+    const emit = createSessionEmitter(
+      (e) => events.push(e),
+      (s) => states.push(s),
+    );
+    const host: KernelHostContext = {
+      protocolVersion: 2,
+      appVersion: "1.0.0",
+      platform: process.platform,
+      arch: process.arch,
+      dataDir: dir,
+      pluginDataDir: join(dir, "plugin-data"),
+      locale: "en",
+      config: { binaryPath: bin },
+      secrets: {},
+      proxyEnv: {},
+      env: {
+        PATH: process.env.PATH,
+        OPENAI_API_KEY: "ambient-should-be-stripped",
+        OPENAI_BASE_URL: "https://ambient.example/v1",
+        NO_PROXY: ".internal",
+      },
+      hostInfo: { isRemote: false, platform: process.platform, arch: process.arch },
+      log() {},
+      async openUrl() { return true; },
+      async beforeEdit() {},
+      async afterEdit() {},
+      onConfigUpdated() { return () => {}; },
+      reportActionProgress() {},
+      reportQuotaUpdated() {},
+      reportAccountsUpdated() {},
+      reportStatusUpdated() {},
+      reportModelsUpdated() {},
+      async promptInput() { return null; },
+      async downloadAsset() { return { path: "" }; },
+      async forwardLoopback() { return { localPort: 0, id: "" }; },
+      async closeLoopback() {},
+      async readLocalCredentials() { return null; },
+      async mcpCall() { return null; },
+      storeNote() {},
+      async readStoreChain() { return { chain: [] }; },
+      async getSecret() { return null; },
+      async setSecret() {},
+      async deleteSecret() {},
+    };
+    const session = await plugin.createSession({
+      instanceId: "relay-1",
+      cwd: dir,
+      settings: { model: "gpt-5.4" },
+      model: "gpt-5.4",
+      mcpServers: [],
+      sdkServers: [],
+      providerRoute: {
+        providerId: "shared-relay",
+        providerName: "Shared Relay",
+        baseUrl: "http://127.0.0.1:45678/codex/v1",
+        apiKey: "scoped-session-token",
+        wireApi: "responses",
+      },
+      hostInfo: host.hostInfo,
+      host,
+      emit,
+      emitStream() {},
+      async beforeEdit() {},
+      async afterEdit() {},
+    });
+    cleanup.push(async () => {
+      await session.dispose?.();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // Initial state must not publish relay model as global options list.
+    expect(states[0]?.model?.options).toBeUndefined();
+    expect(states[0]?.model?.selected).toBe("gpt-5.4");
+
+    await session.send({ id: "u1", text: "hello" }, emit);
+    const spawned = JSON.parse(readFileSync(envDump, "utf8")) as {
+      argv: string[];
+      CODEX_HOME: string;
+      BAOCODE_CODEX_PROXY_KEY: string;
+      OPENAI_API_KEY: string | null;
+      OPENAI_BASE_URL: string | null;
+      NO_PROXY: string;
+      no_proxy: string;
+    };
+    expect(spawned.CODEX_HOME).toContain("relay-homes");
+    expect(spawned.CODEX_HOME).toContain("shared-relay");
+    expect(spawned.BAOCODE_CODEX_PROXY_KEY).toBe("scoped-session-token");
+    expect(spawned.OPENAI_API_KEY).toBeNull();
+    expect(spawned.OPENAI_BASE_URL).toBeNull();
+    expect(spawned.NO_PROXY).toContain("127.0.0.1");
+    expect(spawned.NO_PROXY).toContain("localhost");
+    expect(spawned.NO_PROXY).toContain(".internal");
+    expect(spawned.no_proxy).toBe(spawned.NO_PROXY);
+    expect(spawned.argv).toContain('model_provider="baocode_proxy"');
+    expect(spawned.argv).toContain('model_providers.baocode_proxy.base_url="http://127.0.0.1:45678/codex/v1"');
+    expect(spawned.argv).toContain('model_providers.baocode_proxy.wire_api="responses"');
+    expect(spawned.argv).toContain('model_providers.baocode_proxy.env_key="BAOCODE_CODEX_PROXY_KEY"');
+    // Scoped token never appears in process argv.
+    expect(spawned.argv.join(" ")).not.toContain("scoped-session-token");
+
+    const rpc = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> });
+    // Relay sessions skip model/list & OAuth rate-limit probes.
+    expect(rpc.some((r) => r.method === "model/list")).toBe(false);
+    expect(rpc.some((r) => r.method === "account/rateLimits/read")).toBe(false);
+    expect(rpc.find((r) => r.method === "turn/start")?.params.model).toBe("gpt-5.4");
+
+    // Same-provider model switch takes effect on the next turn without reconnecting.
+    await session.select!("model", "gpt-5.4-mini");
+    await session.send({ id: "u2", text: "second" }, emit);
+    const rpc2 = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> });
+    const turns = rpc2.filter((r) => r.method === "turn/start");
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.params.model).toBe("gpt-5.4-mini");
+  });
 });

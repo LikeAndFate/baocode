@@ -18,6 +18,7 @@ import {
   type KernelTurn,
   type KernelTask,
   type ModelSettingState,
+  type PluginProviderRoute,
   type ProjectRecord,
   type SessionEmitter,
   type SessionRecord,
@@ -28,8 +29,10 @@ import {
   BINARY,
   INSTALL_COMMAND,
   LOGIN_HINT,
+  buildProviderRouteSpawn,
   checkCodexHealth,
   codexEnvironment,
+  relayCodexHome,
   resolveCodexBinary,
   resolveExtraArgs,
   initializeCodex,
@@ -714,18 +717,24 @@ class CodexSession implements KernelSession {
   private readonly mcpToolCalls = new Map<string, Record<string, unknown>>();
   private readonly planText = new Map<string, string>();
   private readonly disablesBuiltinTools: boolean;
+  private readonly providerRoute?: PluginProviderRoute;
   private currentEmit: SessionEmitter;
 
   constructor(ctx: KernelSessionContext) {
     this.ctx = ctx;
     this.currentEmit = ctx.emit;
+    this.providerRoute = ctx.providerRoute;
     this.disablesBuiltinTools =
       Array.isArray(ctx.workspace?.tools) && ctx.workspace.tools.length === 0;
-    const accountCodexHome = resolveCodexHomeForAccount(ctx.host, ctx.accountId);
-    const cachedCatalog = readLastModels(ctx.host, {
-      accountId: ctx.accountId,
-      codexHome: accountCodexHome,
-    });
+    const accountCodexHome = this.providerRoute
+      ? relayCodexHome(ctx.host, this.providerRoute.providerId)
+      : resolveCodexHomeForAccount(ctx.host, ctx.accountId);
+    const cachedCatalog = this.providerRoute
+      ? undefined
+      : readLastModels(ctx.host, {
+          accountId: ctx.accountId,
+          codexHome: accountCodexHome,
+        });
     if (cachedCatalog) {
       this.models = cachedCatalog.models;
       this.effortOptionsByModel = cachedCatalog.effortsByModel;
@@ -734,8 +743,13 @@ class CodexSession implements KernelSession {
       this.hasServerFastMetadata = Object.keys(cachedCatalog.fastByModel).length > 0;
     }
     const model = ctx.settings.model || ctx.model;
-    this.explicitModel = !!model;
+    this.explicitModel = !!model || !!this.providerRoute;
     this.selectedModel = model || cachedCatalog?.defaultModel || this.models[0]!.id;
+    if (this.providerRoute && this.selectedModel) {
+      this.models = [
+        { id: this.selectedModel, label: this.selectedModel, brand: "openai" },
+      ];
+    }
     this.selectedMode =
       ctx.settings.mode === "ask"
         ? "ask"
@@ -858,7 +872,9 @@ class CodexSession implements KernelSession {
     emit.state({
       health: { status: "idle" },
       ...(this.ctx.resume?.id ? { sessionId: this.ctx.resume.id } : {}),
-      model: { options: this.models, selected: this.selectedModel },
+      model: this.providerRoute
+        ? { selected: this.selectedModel }
+        : { options: this.models, selected: this.selectedModel },
       mode: { options: MODES, selected: this.selectedMode },
       permission: { options: PERMISSIONS, selected: this.selectedPermission },
       canFork: false,
@@ -1907,6 +1923,10 @@ class CodexSession implements KernelSession {
   }
 
   async refreshUsage(): Promise<void> {
+    if (this.providerRoute) {
+      this.currentEmit.stats({ limits: [], limitsState: "unavailable" });
+      return;
+    }
     const client = await this.ensureConnected(this.currentEmit);
     try {
       const result = await client.request("account/rateLimits/read", undefined, 5000);
@@ -2532,11 +2552,13 @@ class CodexSession implements KernelSession {
       if (this.disposed || this.generation !== generation) {
         throw new Error("Codex session disposed");
       }
-      const accountCodexHome = resolveCodexHomeForAccount(
-        this.ctx.host,
-        this.ctx.accountId,
-      );
-      if (this.ctx.accountId && !accountCodexHome) {
+      const routeSpawn = this.providerRoute
+        ? buildProviderRouteSpawn(this.ctx.host, this.providerRoute, this.ctx.host.env)
+        : null;
+      const accountCodexHome = routeSpawn
+        ? routeSpawn.codexHome
+        : resolveCodexHomeForAccount(this.ctx.host, this.ctx.accountId);
+      if (!routeSpawn && this.ctx.accountId && !accountCodexHome) {
         const message = "The selected Codex account is unavailable. Select an account and retry.";
         emit.health({ status: "failed", message });
         throw new Error(message);
@@ -2559,9 +2581,12 @@ class CodexSession implements KernelSession {
             executable,
             // Keep all `-c` overrides after `app-server --stdio` (alongside user
             // extraArgs) so Codex's clap parser never drops pre-subcommand `-c`.
+            // Route overrides go last so the selected BaoCode relay wins over
+            // any ambient `config.toml` or user `extraArgs`.
             extraArgs: [
               ...attemptMcpConfig.args,
               ...resolveExtraArgs(this.ctx.host),
+              ...(routeSpawn?.extraArgs ?? []),
               ...[...this.mcpOverrides].flatMap(([name, enabled]) => [
                 "-c",
                 `mcp_servers.${name}.enabled=${enabled}`,
@@ -2569,7 +2594,9 @@ class CodexSession implements KernelSession {
             ],
             cwd: this.ctx.cwd,
             env: {
-              ...codexEnvironment(this.ctx.host, accountCodexHome),
+              ...(routeSpawn
+                ? routeSpawn.env
+                : codexEnvironment(this.ctx.host, accountCodexHome)),
               ...attemptMcpConfig.env,
             },
             onNotification: (method, params) => {
@@ -2697,7 +2724,9 @@ class CodexSession implements KernelSession {
         this.mcpOverrides,
       );
       void this.mcpStatus.refresh();
-      await this.refreshModels(client, emit);
+      if (!this.providerRoute) {
+        await this.refreshModels(client, emit);
+      }
       if (this.disposed || this.client !== client) {
         if (this.client === client) this.client = null;
         await client.close();
@@ -3398,7 +3427,7 @@ class CodexSession implements KernelSession {
       return;
     }
     if (method === "account/rateLimits/updated") {
-      this.updateLimits(params.rateLimits);
+      if (!this.providerRoute) this.updateLimits(params.rateLimits);
       return;
     }
     if (method === "skills/changed") {
@@ -4135,6 +4164,7 @@ export function setCodexSessionTimingsForTest(overrides?: CodexSessionTimings): 
 
 export default defineKernel({
   capabilities: [...CODEX_CAPABILITIES],
+  modelRouting: ["openai-responses"],
   checkHealth: checkCodexHealth,
   ...codexStatusHooks,
   accounts: codexAccountsHandler,

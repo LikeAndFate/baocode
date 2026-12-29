@@ -1,6 +1,6 @@
 {
   "name": "@baocode/kernel-codex",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "BaoCode kernel plugin for OpenAI Codex CLI (native app-server JSON-RPC)",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -83,6 +83,9 @@
       "supportsConcurrent": true
     },
     "supportsRemote": true,
+    "modelRouting": [
+      "openai-responses"
+    ],
     "cli": {
       "binary": "codex",
       "installCommand": "npm install -g @openai/codex",

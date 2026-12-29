@@ -536,6 +536,7 @@ class KernelPluginManifest {
     this.homepage,
     this.protocolMode = defaultProtocolMode,
     this.supportsRemote = false,
+    this.modelRouting = const [],
     this.legacyKernelIds = const [],
     this.skillsDir,
     this.mcpServers = const {},
@@ -587,7 +588,15 @@ class KernelPluginManifest {
   /// `'events'` (default) or `'claude-stream'`.
   final String protocolMode;
   final bool supportsRemote;
+
+  /// App-managed model routing protocols supported by this plugin (e.g.
+  /// `['openai-responses']`).
+  final List<String> modelRouting;
   final List<String> legacyKernelIds;
+
+  /// Whether this plugin declares app-managed model routing for [protocolId].
+  bool supportsModelRouting(String protocolId) =>
+      modelRouting.contains(protocolId);
 
   /// Optional normalized POSIX-style relative path to bundled skills inside the
   /// package directory (e.g. `skills`).
@@ -793,6 +802,7 @@ class KernelPluginManifest {
     }
 
     final supportsRemote = baocode['supportsRemote'] == true;
+    final modelRouting = _parseModelRouting(baocode['modelRouting']);
     final legacyKernelIds = _parseLegacyIds(baocode['legacyKernelIds']);
 
     final rawSkillsDir = baocode.containsKey('skillsDir')
@@ -875,6 +885,7 @@ class KernelPluginManifest {
       homepage: _optionalNonEmpty(packageJson['homepage']) ?? cli?.homepage,
       protocolMode: protocolMode,
       supportsRemote: supportsRemote,
+      modelRouting: modelRouting,
       legacyKernelIds: legacyKernelIds,
       skillsDir: skillsDir,
       mcpServers: mcpServers,
@@ -961,6 +972,7 @@ class KernelPluginManifest {
       homepage: _optionalNonEmpty(json['homepage']),
       protocolMode: protocolMode,
       supportsRemote: json['supportsRemote'] == true,
+      modelRouting: _parseModelRouting(json['modelRouting']),
       legacyKernelIds: _parseLegacyIds(json['legacyKernelIds']),
       skillsDir: skillsDir,
       mcpServers: mcpServers,
@@ -990,12 +1002,31 @@ class KernelPluginManifest {
     'homepage': ?homepage,
     if (protocolMode != defaultProtocolMode) 'protocolMode': protocolMode,
     if (supportsRemote) 'supportsRemote': true,
+    if (modelRouting.isNotEmpty) 'modelRouting': modelRouting,
     if (legacyKernelIds.isNotEmpty) 'legacyKernelIds': legacyKernelIds,
     'skillsDir': ?skillsDir,
     if (mcpServers.isNotEmpty) 'mcpServers': mcpServers,
     if (actions.isNotEmpty) 'actions': [for (final a in actions) a.toJson()],
     if (accounts case final acc?) 'accounts': acc.toJson(),
   };
+
+  static List<String> _parseModelRouting(Object? raw) {
+    if (raw == null) return const [];
+    if (raw is! List) {
+      throw const FormatException(
+        'baocode.modelRouting must be an array of protocol ids.',
+      );
+    }
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in raw) {
+      if (item is! String) continue;
+      final trimmed = item.trim();
+      if (trimmed.isEmpty || !seen.add(trimmed)) continue;
+      out.add(trimmed);
+    }
+    return out.isEmpty ? const [] : List.unmodifiable(out);
+  }
 
   static List<String> _parseLegacyIds(Object? raw) {
     if (raw is! List) return const [];
@@ -1409,6 +1440,14 @@ class InstalledPluginRecord {
   final KernelPluginManifest manifest;
 
   bool get isLinked => linkedPath != null;
+
+  /// Whether this record is the local trusted official Codex plugin declaring
+  /// OpenAI Responses model routing (`baocode.modelRouting`).
+  bool get isTrustedCodexRelay =>
+      id == 'codex' &&
+      !isLinked &&
+      source == 'bundled:codex' &&
+      manifest.supportsModelRouting('openai-responses');
 
   InstalledPluginRecord copyWith({
     String? name,

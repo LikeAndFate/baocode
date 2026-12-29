@@ -5,10 +5,11 @@ import 'package:flutter/foundation.dart';
 import '../channel/channel_setup.dart' show ChannelSetup;
 import '../kernel/claude_code/claude_core_setting.dart';
 import '../kernel/plugins/plugin_model_ref.dart'
-    show parsePluginModelRef, pluginModelRef;
+    show parsePluginModelRef, parsePluginRoutedModelRef, pluginModelRef;
 import '../settings/user_settings.dart';
 import 'model_provider.dart';
 import 'secret_store.dart';
+import 'upstream.dart' show UpstreamUrls;
 
 /// The upstreams Settings → Models keeps, read from settings.json and
 /// written back to it; their keys in the keychain ([SecretStore]).
@@ -68,6 +69,8 @@ class ModelProviders extends ChangeNotifier {
   static const legacyAgyProviderIdsKey = 'models.legacyAgyProviderIds';
   static const builtinHiddenKey = 'models.builtin.hidden';
   static const defaultKey = 'models.default';
+  static const defaultCliKey = 'models.defaultCli';
+  static const defaultModelsByCliKey = 'models.defaultByCli';
   static const auxiliaryKey = 'models.auxiliary';
   static const actionsKey = 'models.actions';
   static const imageKey = 'models.image';
@@ -288,6 +291,55 @@ class ModelProviders extends ChangeNotifier {
             (id) => this.provider(id)?.protocol == ProviderProtocol.antigravity,
           );
 
+  /// Enabled chat models of [provider] that can be routed to Codex CLI over
+  /// OpenAI Responses (exact protocol check, excluding account providers,
+  /// image models, and endpoints without a valid Responses URL).
+  List<ProviderModel> codexRelayModelsOf(ModelProvider provider) {
+    if (!provider.enabled || provider.protocol.usesAccounts) return const [];
+    return [
+      for (final model in provider.enabledModels)
+        if (provider.protocolOf(model) == ProviderProtocol.openaiResponses &&
+            UpstreamUrls.conversation(provider.speakingFor(model.id)) != null)
+          model,
+    ];
+  }
+
+  /// Enabled providers that have at least one OpenAI Responses chat model
+  /// routable to Codex CLI.
+  List<ModelProvider> get codexRelayProviders => [
+    for (final provider in enabled)
+      if (codexRelayModelsOf(provider).isNotEmpty) provider,
+  ];
+
+  /// Exact lookup of a Codex relay model (`providerId`, `modelId`). Unlike
+  /// [resolve], never falls back to `provider.roles.main`.
+  ({ModelProvider provider, ProviderModel model})? resolveCodexRelayModel(
+    String? providerId,
+    String? modelId,
+  ) {
+    if (providerId == null ||
+        providerId.isEmpty ||
+        modelId == null ||
+        modelId.isEmpty) {
+      return null;
+    }
+    final found = provider(providerId);
+    if (found == null || !found.enabled || found.protocol.usesAccounts) {
+      return null;
+    }
+    final info = found.model(modelId);
+    if (info == null || !info.enabled || info.kind.generatesImages) {
+      return null;
+    }
+    if (found.protocolOf(info) != ProviderProtocol.openaiResponses) {
+      return null;
+    }
+    if (UpstreamUrls.conversation(found.speakingFor(info.id)) == null) {
+      return null;
+    }
+    return (provider: found, model: info);
+  }
+
   /// The provider and model [ref] (a [modelRef]) picks, if both are there;
   /// the provider's main model when the one picked is gone, or is an image
   /// model (not one to converse with).
@@ -342,6 +394,103 @@ class ModelProviders extends ChangeNotifier {
       remapLegacyModelRef(model),
     _ => null,
   };
+
+  /// Whether per-CLI default settings (`models.defaultCli` or
+  /// `models.defaultByCli`) have been explicitly written.
+  bool get hasPerCliDefaults =>
+      _read(defaultCliKey) != null || _read(defaultModelsByCliKey) != null;
+
+  /// Explicit default CLI for new sessions (`'claude-code'` or a plugin id),
+  /// or `null` for "Last used". Falls back to legacy `models.default` when no
+  /// per-CLI setting has been written yet.
+  String? get defaultCli {
+    final raw = _read(defaultCliKey);
+    if (raw is String && raw.trim().isNotEmpty) return raw.trim();
+    if (hasPerCliDefaults) return null;
+    final legacy = defaultModel;
+    if (legacy == null) return null;
+    if (parsePluginModelRef(legacy) case final ref?) return ref.pluginId;
+    return builtinProviderId;
+  }
+
+  Future<void> setDefaultCli(String? cliId) async {
+    final trimmed = cliId?.trim();
+    if (!hasPerCliDefaults) {
+      // Preserve legacy `models.default` into per-CLI map before switching.
+      final legacy = defaultModel;
+      if (legacy != null) {
+        final legacyCli =
+            parsePluginModelRef(legacy)?.pluginId ?? builtinProviderId;
+        await _write(defaultModelsByCliKey, {legacyCli: legacy});
+      } else {
+        await _write(defaultModelsByCliKey, const <String, String>{});
+      }
+    }
+    await _write(
+      defaultCliKey,
+      (trimmed == null || trimmed.isEmpty) ? null : trimmed,
+    );
+  }
+
+  /// Map of CLI id (`'claude-code'` or plugin id) → saved default model ref.
+  Map<String, String> get defaultModelsByCli {
+    final raw = _read(defaultModelsByCliKey);
+    if (raw is Map) {
+      final out = <String, String>{};
+      for (final MapEntry(:key, :value) in raw.entries) {
+        if (key is String &&
+            key.trim().isNotEmpty &&
+            value is String &&
+            value.trim().isNotEmpty) {
+          final remapped = remapLegacyModelRef(value.trim());
+          if (remapped != null && remapped.isNotEmpty) {
+            out[key.trim()] = remapped;
+          }
+        }
+      }
+      return Map.unmodifiable(out);
+    }
+    if (hasPerCliDefaults) return const {};
+    final legacy = defaultModel;
+    if (legacy == null) return const {};
+    final legacyCli =
+        parsePluginModelRef(legacy)?.pluginId ?? builtinProviderId;
+    return Map.unmodifiable({legacyCli: legacy});
+  }
+
+  /// Default model configured for [cliId], or `null` for "Last used on this CLI".
+  String? defaultModelForCli(String cliId) {
+    final model = defaultModelsByCli[cliId];
+    if (model == null || model.isEmpty) return null;
+    if (cliId == builtinProviderId &&
+        !builtinAvailable &&
+        parseModelRef(model) == null) {
+      return null;
+    }
+    return model;
+  }
+
+  /// Sets the default model for [cliId] (`null` for "Last used on this CLI").
+  /// Preserves any legacy inferred [defaultCli] on the first write and keeps
+  /// legacy `models.default` in sync when updating Claude Code alone so older
+  /// readers stay consistent.
+  Future<void> setDefaultModelForCli(String cliId, String? model) async {
+    final legacyDefaultCli = hasPerCliDefaults ? null : defaultCli;
+    final map = Map<String, String>.of(defaultModelsByCli);
+    final trimmed = model?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      map.remove(cliId);
+    } else {
+      map[cliId] = trimmed;
+    }
+    if (legacyDefaultCli != null) {
+      await _write(defaultCliKey, legacyDefaultCli);
+    }
+    await _write(defaultModelsByCliKey, map);
+    if (cliId == builtinProviderId) {
+      await _write(defaultKey, (trimmed == null || trimmed.isEmpty) ? null : trimmed);
+    }
+  }
 
   /// The auxiliary model, as kept: what the app's own small jobs ask
   /// (agents' titles, commit messages). A [modelRef], a `@plugin:<id>/<model>`,
@@ -510,10 +659,25 @@ class ModelProviders extends ChangeNotifier {
     if (parseModelRef(defaultModel)?.provider == id) {
       await setDefaultModel(null);
     }
-    if (parseModelRef(auxiliaryModel)?.provider == id) {
+    final perCli = Map<String, String>.of(defaultModelsByCli);
+    var perCliChanged = false;
+    for (final entry in perCli.entries.toList()) {
+      final ref = entry.value;
+      if (parseModelRef(ref)?.provider == id ||
+          parsePluginRoutedModelRef(ref)?.providerId == id) {
+        perCli.remove(entry.key);
+        perCliChanged = true;
+      }
+    }
+    if (perCliChanged) {
+      await _write(defaultModelsByCliKey, perCli);
+    }
+    if (parseModelRef(auxiliaryModel)?.provider == id ||
+        parsePluginRoutedModelRef(auxiliaryModel)?.providerId == id) {
       await setAuxiliaryModel(null);
     }
-    if (parseModelRef(actionsModel)?.provider == id) {
+    if (parseModelRef(actionsModel)?.provider == id ||
+        parsePluginRoutedModelRef(actionsModel)?.providerId == id) {
       await setActionsModel(null);
     }
     if (parseModelRef(imageModel)?.provider == id) {
@@ -541,7 +705,12 @@ class ModelProviders extends ChangeNotifier {
   Future<void> setBuiltinHidden(bool hidden) =>
       _write(builtinHiddenKey, hidden ? true : null);
 
-  Future<void> setDefaultModel(String? model) => _write(defaultKey, model);
+  Future<void> setDefaultModel(String? model) async {
+    await _write(defaultKey, model);
+    if (hasPerCliDefaults) {
+      await setDefaultModelForCli(builtinProviderId, model);
+    }
+  }
 
   /// A fresh id for a new provider, from its [name].
   String newId(String name) {

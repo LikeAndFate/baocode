@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import '../models/proxy/translate/json_value.dart';
+import '../models/proxy/translate/responses_response.dart'
+    show extractResponsesUsage;
 import 'usage_record.dart';
 import 'usage_trace.dart';
 
@@ -426,6 +429,50 @@ UsageRequestInfo analyzeRequest(
   );
 }
 
+/// Lightweight request analysis for native OpenAI Responses requests proxied
+/// directly for Codex CLI.
+UsageRequestInfo analyzeResponsesRequest(
+  Map<String, Object?> body, {
+  UsageClass requestClass = UsageClass.main,
+  bool detailed = true,
+}) {
+  final input = switch (body['input']) {
+    final List<Object?> list => list,
+    _ => const <Object?>[],
+  };
+  final tools = switch (body['tools']) {
+    final List<Object?> list => list,
+    _ => const <Object?>[],
+  };
+  if (!detailed) {
+    return UsageRequestInfo(
+      requestClass: requestClass,
+      messages: input.length,
+      toolCount: tools.length,
+    );
+  }
+  final systemTokens = switch (body['instructions']) {
+    final String text when text.isNotEmpty => estimateTokens(text),
+    _ => 0,
+  };
+  final toolTokens = tools.isEmpty ? 0 : _jsonTokens(tools);
+  final conversationTokens = switch (body['input']) {
+    final String text when text.isNotEmpty => estimateTokens(text),
+    final List<Object?> list when list.isNotEmpty => _jsonTokens(list),
+    _ => 0,
+  };
+  return UsageRequestInfo(
+    requestClass: requestClass,
+    context: UsageContext(
+      system: systemTokens,
+      tools: toolTokens,
+      user: conversationTokens,
+    ),
+    messages: input.length,
+    toolCount: tools.length,
+  );
+}
+
 /// A request's context as it is counted, part by part and name by name;
 /// what Claude Code puts in the messages of its own (CLAUDE.md, the
 /// skills, the tools deferred, the MCP servers' instructions) taken out of
@@ -692,6 +739,174 @@ class UsageMeter {
     _bytes!.add(chunk);
   }
 
+  bool _responsesMode = false;
+
+  /// Bytes of a native OpenAI Responses API answer (SSE or JSON), parsed
+  /// incrementally without interfering with Anthropic SSE tracking.
+  void responsesBytes(List<int> chunk) {
+    _responsesMode = true;
+    _responseBytes += chunk.length;
+    trace
+      ?..passedOn = true
+      ..upstreamBytes(chunk);
+    _bytes ??= _utf8.startChunkedConversion(_StringSink(_feedResponses));
+    _bytes!.add(chunk);
+  }
+
+  void _feedResponses(String text) {
+    if (!stream) _whole.write(text);
+    _pending.write(text);
+    final buffered = _pending.toString();
+    final end = buffered.lastIndexOf('\n');
+    if (end < 0) return;
+    _pending
+      ..clear()
+      ..write(buffered.substring(end + 1));
+    for (final line in const LineSplitter().convert(
+      buffered.substring(0, end),
+    )) {
+      _responsesLine(line);
+    }
+  }
+
+  void _responsesLine(String line) {
+    if (!line.startsWith('data:')) return;
+    _sawEvent = true;
+    final payload = line.substring(5).trim();
+    if (payload.isEmpty || payload == '[DONE]') return;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(payload);
+    } on FormatException {
+      return;
+    }
+    if (decoded is! Map<Object?, Object?>) return;
+    final type = decoded['type'];
+    if (type is! String || type.isEmpty) {
+      responsesMessage(decoded);
+      return;
+    }
+    switch (type) {
+      case 'response.output_text.delta':
+      case 'response.reasoning_summary_text.delta':
+      case 'response.function_call_arguments.delta':
+      case 'response.custom_tool_call_input.delta':
+        final delta = decoded['delta'];
+        if (delta is String && delta.isNotEmpty) {
+          _firstToken ??= _watch.elapsed;
+        }
+      case 'response.output_item.added':
+        if (decoded['item'] case final Map<Object?, Object?> item) {
+          final itemType = item['type'];
+          if (itemType != null && itemType != 'reasoning') {
+            _firstToken ??= _watch.elapsed;
+          }
+        }
+      case 'response.output_item.done':
+        if (decoded['item'] case final Map<Object?, Object?> item) {
+          final itemType = item['type'];
+          if (itemType == 'web_search_call') {
+            _searchesDone++;
+          } else if (itemType == 'function_call' ||
+              itemType == 'custom_tool_call' ||
+              itemType == 'mcp_call') {
+            final name = item['name'];
+            if (name is String && name.isNotEmpty) {
+              _toolCalls[name] = (_toolCalls[name] ?? 0) + 1;
+            }
+          }
+        }
+      case 'response.created':
+      case 'response.in_progress':
+        if (decoded['response'] case final Map<Object?, Object?> resp) {
+          if (resp['model'] case final String model when model.isNotEmpty) {
+            _upstreamModel ??= model;
+          }
+          if (resp['service_tier'] case final String tier
+              when tier.isNotEmpty) {
+            _serviceTier = tier;
+          }
+        }
+      case 'response.completed':
+      case 'response.incomplete':
+      case 'response.failed':
+        if (decoded['response'] case final Map<Object?, Object?> resp) {
+          responsesMessage(resp);
+        }
+      case 'error':
+        final err = decoded['error'];
+        final message = switch (err) {
+          {'message': final String msg} when msg.isNotEmpty => msg,
+          _ =>
+            decoded['message'] is String ? decoded['message'] as String : null,
+        };
+        if (message != null && message.isNotEmpty) fail(message);
+    }
+  }
+
+  /// Parses a complete OpenAI Responses `response` object (non-stream or
+  /// terminal SSE event) using `extractResponsesUsage` so net input, cached
+  /// tokens, output, and reasoning tokens match translated Responses calls.
+  void responsesMessage(Object? json) {
+    if (json is! Map<Object?, Object?>) return;
+    _firstToken ??= _watch.elapsed;
+    if (json['model'] case final String model when model.isNotEmpty) {
+      _upstreamModel ??= model;
+    }
+    if (json['service_tier'] case final String tier when tier.isNotEmpty) {
+      _serviceTier = tier;
+    }
+    final root = JsonValue(json);
+    final usage = root.get('usage');
+    if (usage.exists && !usage.isNull) {
+      final (netInput, output, cacheRead, cacheWrite) = extractResponsesUsage(
+        usage,
+      );
+      if (netInput > 0) _input = netInput;
+      if (output > 0) _output = output;
+      if (cacheRead > 0) _cacheRead = cacheRead;
+      if (cacheWrite > 0) _cacheWrite = cacheWrite;
+      final reasoning = usage.get('output_tokens_details.reasoning_tokens');
+      if (reasoning.type == JsonType.number && reasoning.integer > _reasoning) {
+        _reasoning = reasoning.integer;
+      }
+    }
+    final status = json['status'];
+    if (status == 'incomplete') {
+      final reason = root.get('incomplete_details.reason').string;
+      _stopReason = reason.isNotEmpty ? reason : 'incomplete';
+    } else if (status == 'failed') {
+      _stopReason = 'error';
+      final errMsg = root.get('error.message').string;
+      if (errMsg.isNotEmpty) fail(errMsg);
+    } else if (status is String && status.isNotEmpty) {
+      _stopReason = status;
+    }
+    if (json['output'] case final List<Object?> outputItems) {
+      var webSearches = 0;
+      for (final item in outputItems) {
+        if (item is! Map<Object?, Object?>) continue;
+        final itemType = item['type'];
+        if (itemType == 'web_search_call') {
+          webSearches++;
+        } else if (!_sawEvent &&
+            (itemType == 'function_call' ||
+                itemType == 'custom_tool_call' ||
+                itemType == 'mcp_call')) {
+          final name = item['name'];
+          if (name is String && name.isNotEmpty) {
+            _toolCalls[name] = (_toolCalls[name] ?? 0) + 1;
+          }
+        }
+      }
+      if (webSearches > _searchesWhole) _searchesWhole = webSearches;
+    }
+    if (json['error'] case {'message': final String msg}
+        when msg.isNotEmpty) {
+      fail(msg);
+    }
+  }
+
   /// The answer whole: a message, not events.
   void message(Object? json) {
     if (json is! Map) return;
@@ -839,11 +1054,20 @@ class UsageMeter {
     if (_pending.isNotEmpty) {
       final rest = _pending.toString();
       _pending.clear();
-      _line(rest);
+      if (_responsesMode) {
+        _responsesLine(rest);
+      } else {
+        _line(rest);
+      }
     }
     if (!stream && !_sawEvent && _whole.isNotEmpty) {
       try {
-        message(jsonDecode(_whole.toString()));
+        final decoded = jsonDecode(_whole.toString());
+        if (_responsesMode) {
+          responsesMessage(decoded);
+        } else {
+          message(decoded);
+        }
       } on FormatException {
         // Not a message.
       }

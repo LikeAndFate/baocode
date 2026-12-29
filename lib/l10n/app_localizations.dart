@@ -11672,6 +11672,42 @@ abstract class AppLocalizations {
   /// **'Last picked'**
   String get modelsDefaultLast;
 
+  /// No description provided for @modelsDefaultCli.
+  ///
+  /// In en, this message translates to:
+  /// **'Default CLI for New Sessions'**
+  String get modelsDefaultCli;
+
+  /// No description provided for @modelsDefaultCliDescription.
+  ///
+  /// In en, this message translates to:
+  /// **'Unset, a new session starts with the CLI last used.'**
+  String get modelsDefaultCliDescription;
+
+  /// No description provided for @modelsDefaultCliLast.
+  ///
+  /// In en, this message translates to:
+  /// **'Last used'**
+  String get modelsDefaultCliLast;
+
+  /// No description provided for @modelsDefaultForCli.
+  ///
+  /// In en, this message translates to:
+  /// **'{cli} Default Model'**
+  String modelsDefaultForCli(String cli);
+
+  /// No description provided for @modelsDefaultForCliLast.
+  ///
+  /// In en, this message translates to:
+  /// **'Last picked on this CLI'**
+  String get modelsDefaultForCliLast;
+
+  /// No description provided for @modelsDefaultBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Default'**
+  String get modelsDefaultBadge;
+
   /// No description provided for @modelsChoiceLabel.
   ///
   /// In en, this message translates to:

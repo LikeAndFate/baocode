@@ -106,6 +106,7 @@ export async function auxiliaryPrompt(
   try {
     client = await openCodex(ctx, controller.signal, {
       cwd,
+      ...(params.providerRoute ? { providerRoute: params.providerRoute } : {}),
       onRequest(id, method) {
         // The client translates thrown errors into JSON-RPC failures, even
         // before openCodex has finished the initialize handshake.

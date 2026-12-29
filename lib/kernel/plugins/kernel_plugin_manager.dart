@@ -428,8 +428,13 @@ abstract class KernelPluginManager extends ChangeNotifier {
     String? effort,
     int? maxTokens,
     String? cwd,
+    Map<String, Object?>? providerRoute,
     Future<void>? cancel,
   }) async => null;
+
+  /// Verifies that local trusted plugin [id] has initialized and confirmed
+  /// runtime support for [protocolId] model routing (e.g. `'openai-responses'`).
+  Future<bool> verifyModelRouting(String id, String protocolId) async => false;
 
   /// Tells plugin [id] to delete backend state for [sessionId].
   Future<void> forgetSession(

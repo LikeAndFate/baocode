@@ -22,7 +22,14 @@ import '../ide/host_paths.dart';
 import '../kernel/agent_kernel.dart';
 import '../kernel/kernel_registry.dart';
 import '../kernel/kernel_types.dart';
+import '../kernel/plugins/kernel_plugin_manager.dart'
+    show
+        KernelPluginManager,
+        parsePluginModelRef,
+        parsePluginRoutedModelRef,
+        pluginModelRef;
 import '../l10n/l10n.dart';
+import '../models/model_provider.dart' show builtinProviderId, parseModelRef;
 import '../models/model_providers.dart';
 import '../orchestrator/orchestrator_board.dart' show OrchestratorBoardStore;
 import '../orchestrator/orchestrator_runtime.dart'
@@ -1704,12 +1711,166 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
     return Map.unmodifiable(result);
   }
 
-  /// The model a new agent starts on: Settings → Models' pick, else the
-  /// one last picked; null for its kernel's own.
-  String? get newAgentModel =>
-      ModelProviders.current.defaultModel ??
-      _settings[KernelChoiceKind.model.name];
+  static String _cliIdOfModel(String? model) =>
+      parsePluginModelRef(model)?.pluginId ?? builtinProviderId;
+
+  bool _isUsableLastModel(String model, {required bool isRemote}) {
+    final providers = ModelProviders.current;
+    final normalized = providers.remapLegacyModelRef(model);
+    if (normalized == null || normalized.isEmpty) return false;
+    if (parsePluginRoutedModelRef(normalized) case final routed?) {
+      if (isRemote) return false;
+      final plugin = KernelPluginManager.current?.findByKernelId(
+        routed.pluginId,
+      );
+      if (plugin == null || !plugin.enabled || !plugin.isTrustedCodexRelay) {
+        return false;
+      }
+      return providers.resolveCodexRelayModel(
+            routed.providerId,
+            routed.modelId,
+          ) !=
+          null;
+    }
+    if (parsePluginModelRef(normalized) case final ref?) {
+      final plugin = KernelPluginManager.current?.findByKernelId(ref.pluginId);
+      if (plugin == null || !plugin.enabled) return false;
+      if (isRemote && !plugin.manifest.supportsRemote) return false;
+      return true;
+    }
+    if (parseModelRef(normalized) case final ref?) {
+      final found = providers.provider(ref.provider);
+      if (found != null) {
+        if (!found.enabled) return false;
+        final info = found.model(ref.model);
+        if (info == null || !info.enabled || info.kind.generatesImages) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  Map<String, String> _newAgentSettings(
+    String projectPath,
+    String agentCwd, {
+    bool noQuestions = false,
+    bool approvesAll = false,
+  }) {
+    final base = Map<String, String>.of(_preferredSettingsFor(agentCwd))
+      ..remove(KernelChoiceKind.model.name);
+    final resolvedDefaultModel = _resolveNewAgentModel(agentCwd);
+    final setupCwd =
+        RemoteLocation.isRemote(agentCwd) !=
+            RemoteLocation.isRemote(projectPath)
+        ? agentCwd
+        : (agentSetup?.call(agentCwd) != null ? agentCwd : projectPath);
+    return _setUp(setupCwd, {
+      ...base,
+      // Settings → Models' per-CLI default (or last picked), over the global fallback.
+      KernelChoiceKind.model.name: ?resolvedDefaultModel,
+      if (noQuestions) KernelChoiceKind.mode.name: 'agent',
+      if (approvesAll) KernelChoiceKind.permission.name: 'bypassPermissions',
+    });
+  }
+
+  String? _resolveNewAgentModel(String? cwd) {
+    final providers = ModelProviders.current;
+    final host = cwd == null ? null : RemoteLocation.hostOf(cwd);
+    final plugins = KernelPluginManager.current;
+    if (host != null) {
+      final configuredCli = providers.defaultCli;
+      if (configuredCli != null) {
+        if (configuredCli != builtinProviderId) {
+          final plugin = plugins?.findByKernelId(configuredCli);
+          if (plugin != null &&
+              plugin.enabled &&
+              plugin.manifest.supportsRemote) {
+            final fixed = providers.defaultModelForCli(plugin.id);
+            if (fixed != null && parsePluginRoutedModelRef(fixed) == null) {
+              return fixed;
+            }
+            if (_hostModels[host] case final last?
+                when _cliIdOfModel(last) == plugin.id &&
+                    _isUsableLastModel(last, isRemote: true)) {
+              return last;
+            }
+            return pluginModelRef(plugin.id);
+          }
+          // Configured plugin is disabled or remote-incapable: do not inherit
+          // an unrelated CLI's host history.
+          return null;
+        }
+        final fixed = providers.defaultModelForCli(builtinProviderId);
+        if (fixed != null) return fixed;
+        if (_hostModels[host] case final last?
+            when _cliIdOfModel(last) == builtinProviderId &&
+                _isUsableLastModel(last, isRemote: true)) {
+          return last;
+        }
+        return null;
+      }
+      if (_hostModels[host] case final last?
+          when _isUsableLastModel(last, isRemote: true)) {
+        return last;
+      }
+      final legacy = providers.defaultModel;
+      if (legacy != null && parsePluginRoutedModelRef(legacy) == null) {
+        return legacy;
+      }
+      return null;
+    }
+
+    final configuredCli = providers.defaultCli;
+    final String targetCli;
+    if (configuredCli != null) {
+      if (configuredCli == builtinProviderId) {
+        targetCli = builtinProviderId;
+      } else {
+        final plugin = plugins?.findByKernelId(configuredCli);
+        targetCli = (plugin != null && plugin.enabled)
+            ? plugin.id
+            : builtinProviderId;
+      }
+    } else {
+      final lastOverall = _settings[KernelChoiceKind.model.name];
+      final lastCli = _cliIdOfModel(lastOverall);
+      if (lastCli != builtinProviderId) {
+        final plugin = plugins?.findByKernelId(lastCli);
+        targetCli = (plugin != null && plugin.enabled)
+            ? plugin.id
+            : builtinProviderId;
+      } else {
+        targetCli = builtinProviderId;
+      }
+    }
+
+    if (providers.defaultModelForCli(targetCli) case final fixed?) {
+      return fixed;
+    }
+    if (_cliModels[targetCli] case final perCliLast?
+        when _isUsableLastModel(perCliLast, isRemote: false)) {
+      return perCliLast;
+    }
+    if (_settings[KernelChoiceKind.model.name] case final last?
+        when _cliIdOfModel(last) == targetCli &&
+            _isUsableLastModel(last, isRemote: false)) {
+      return last;
+    }
+    if (targetCli != builtinProviderId) {
+      return pluginModelRef(targetCli);
+    }
+    return null;
+  }
+
+  /// The model a new agent starts on: Settings → Models' per-CLI defaults,
+  /// else the one last picked for that CLI; null for its kernel's own.
+  String? get newAgentModel => _resolveNewAgentModel(null);
   final Map<String, String> _settings = {};
+
+  /// The model last picked on each CLI (`'claude-code'` or plugin id) for
+  /// local projects, kept independent across CLIs and apart from remote hosts.
+  final Map<String, String> _cliModels = {};
 
   /// The model last picked on each SSH host, by host key: kept apart from
   /// local [_settings] so local and remote hosts keep independent defaults.
@@ -3750,6 +3911,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       _settings.remove(KernelChoiceKind.mode.name);
     }
     _hostModels.addAll(strings(kept['hostModels']));
+    _cliModels.addAll(strings(kept['cliModels']));
     // A provider's model's context (by its number of tokens) was kept as
     // shown, picked or not, before #914: let go once, for each to follow
     // its upstream until one is picked.
@@ -3951,6 +4113,7 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       if (_paneTabs) 'paneTabs': true,
       'settings': _settings,
       if (_hostModels.isNotEmpty) 'hostModels': _hostModels,
+      if (_cliModels.isNotEmpty) 'cliModels': _cliModels,
       'contextPicks': 1,
       'agents': _agentSettings,
       'ignoredRecommendations': [..._ignoredRecommendations],
@@ -4248,14 +4411,22 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
         before.permission,
         snapshot.permission,
       );
-      if (RemoteLocation.hostOf(thread.project.path) case final host?) {
+      final effectiveCwd =
+          (thread.isOpen ? thread.session.kernelContext.cwd : null) ??
+          thread.project.path;
+      if (RemoteLocation.hostOf(effectiveCwd) case final host?) {
         final now = snapshot.model;
         if (now != null && before.model != null && now != before.model) {
           _hostModels[host] = now;
           changed = true;
         }
       } else {
-        remember(KernelChoiceKind.model, before.model, snapshot.model);
+        final now = snapshot.model;
+        if (now != null && before.model != null && now != before.model) {
+          _settings[KernelChoiceKind.model.name] = now;
+          _cliModels[_cliIdOfModel(now)] = now;
+          changed = true;
+        }
       }
       remember(KernelChoiceKind.effort, before.effort, snapshot.effort);
       remember(KernelChoiceKind.context, before.context, snapshot.context);
@@ -4700,12 +4871,12 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
           null => null,
         } ??
         _preferredKernel;
-    final settings = _setUp(project.path, {
-      ..._preferredSettingsFor(project.path),
-      KernelChoiceKind.model.name: ?ModelProviders.current.defaultModel,
-      if (noQuestions) KernelChoiceKind.mode.name: 'agent',
-      if (approvesAll) KernelChoiceKind.permission.name: 'bypassPermissions',
-    });
+    final settings = _newAgentSettings(
+      project.path,
+      workerCwd,
+      noQuestions: noQuestions,
+      approvesAll: approvesAll,
+    );
     if (resume != null && resume.id.trim().isNotEmpty) {
       markOrchestratorWorkerSession(resume.id);
     }
@@ -4878,12 +5049,12 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
       'EnterPlanMode',
       'ExitPlanMode',
     ];
-    final settings = _setUp(project.path, {
-      ..._preferredSettingsFor(project.path),
-      KernelChoiceKind.model.name: ?ModelProviders.current.defaultModel,
-      KernelChoiceKind.mode.name: 'agent',
-      KernelChoiceKind.permission.name: 'bypassPermissions',
-    });
+    final settings = _newAgentSettings(
+      project.path,
+      workerCwd,
+      noQuestions: true,
+      approvesAll: true,
+    );
     final thread = AgentThread._(
       project: project,
       kernel: resolvedKernel,
@@ -4991,14 +5162,13 @@ class Workspace extends ChangeNotifier implements ColorThemeStorage {
           null => null,
         } ??
         _preferredKernel;
-    final settings = _setUp(project.path, {
-      ..._preferredSettingsFor(project.path),
-      // Settings → Models' pick, if any, over the last one.
-      KernelChoiceKind.model.name: ?ModelProviders.current.defaultModel,
-      if (noQuestions) KernelChoiceKind.mode.name: 'agent',
-      if (approvesAll) KernelChoiceKind.permission.name: 'bypassPermissions',
-    });
     final agentCwd = cwd ?? project.path;
+    final settings = _newAgentSettings(
+      project.path,
+      agentCwd,
+      noQuestions: noQuestions,
+      approvesAll: approvesAll,
+    );
     final thread = AgentThread._(
       project: project,
       kernel: resolvedKernel,

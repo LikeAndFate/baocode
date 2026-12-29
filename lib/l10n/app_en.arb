@@ -5102,6 +5102,19 @@
   "modelsDefault": "Default Model for New Sessions",
   "modelsDefaultDescription": "Unset, a new session starts with the model last picked.",
   "modelsDefaultLast": "Last picked",
+  "modelsDefaultCli": "Default CLI for New Sessions",
+  "modelsDefaultCliDescription": "Unset, a new session starts with the CLI last used.",
+  "modelsDefaultCliLast": "Last used",
+  "modelsDefaultForCli": "{cli} Default Model",
+  "@modelsDefaultForCli": {
+    "placeholders": {
+      "cli": {
+        "type": "String"
+      }
+    }
+  },
+  "modelsDefaultForCliLast": "Last picked on this CLI",
+  "modelsDefaultBadge": "Default",
   "modelsChoiceLabel": "{label}: {value}",
   "@modelsChoiceLabel": {
     "placeholders": {

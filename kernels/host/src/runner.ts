@@ -46,6 +46,7 @@ import type {
   PluginAccountSelectResult,
   PluginAccountsSnapshot,
   PluginHostInfo,
+  PluginProviderRoute,
   PluginQuotaSnapshot,
   PluginStatusPanel,
   PromptInputOptions,
@@ -226,6 +227,80 @@ function parseHostInfo(
     ...(hostName !== undefined ? { hostName } : {}),
     platform: typeof rec.platform === "string" ? rec.platform : fallbackPlatform,
     arch: typeof rec.arch === "string" ? rec.arch : fallbackArch,
+  };
+}
+
+function parseProviderRoute(raw: unknown): PluginProviderRoute | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      'Parameter "providerRoute" must be an object',
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const providerId =
+    typeof obj.providerId === "string" ? obj.providerId.trim() : "";
+  if (
+    !providerId ||
+    providerId.includes("/") ||
+    providerId.includes("\\") ||
+    providerId.includes("..")
+  ) {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      'Invalid "providerRoute.providerId"',
+    );
+  }
+  const baseUrl = typeof obj.baseUrl === "string" ? obj.baseUrl.trim() : "";
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(baseUrl);
+  } catch {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      'Invalid "providerRoute.baseUrl"',
+    );
+  }
+  if (
+    parsedUrl.protocol !== "http:" ||
+    (parsedUrl.hostname !== "127.0.0.1" && parsedUrl.hostname !== "localhost") ||
+    !parsedUrl.port
+  ) {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      '"providerRoute.baseUrl" must target a local loopback HTTP proxy',
+    );
+  }
+  const apiKey = typeof obj.apiKey === "string" ? obj.apiKey.trim() : "";
+  if (!apiKey) {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      'Missing "providerRoute.apiKey"',
+    );
+  }
+  const wireApi = typeof obj.wireApi === "string" ? obj.wireApi.trim() : "";
+  if (wireApi !== "responses") {
+    throw new RpcMethodError(
+      RPC_INVALID_PARAMS,
+      'Unsupported "providerRoute.wireApi"',
+    );
+  }
+  const providerName =
+    typeof obj.providerName === "string" && obj.providerName.trim()
+      ? obj.providerName.trim()
+      : undefined;
+  const noProxy =
+    typeof obj.noProxy === "string" && obj.noProxy.trim()
+      ? obj.noProxy.trim()
+      : undefined;
+  return {
+    providerId,
+    ...(providerName ? { providerName } : {}),
+    baseUrl,
+    apiKey,
+    wireApi: "responses",
+    ...(noProxy ? { noProxy } : {}),
   };
 }
 
@@ -989,11 +1064,22 @@ async function main(): Promise<void> {
       typeof params.accountId === "string" && params.accountId.trim().length > 0
         ? params.accountId.trim()
         : undefined;
+    const providerRoute = parseProviderRoute(params.providerRoute);
+    if (providerRoute && explicitAccountId !== undefined) {
+      throw new RpcMethodError(
+        RPC_INVALID_PARAMS,
+        'Cannot specify both "accountId" and "providerRoute"',
+      );
+    }
     const sessionId =
       typeof params.sessionId === "string" ? params.sessionId : undefined;
     const model = typeof params.model === "string" ? params.model : undefined;
     let resolvedAccountId = explicitAccountId;
-    if (resolvedAccountId === undefined && plugin.accounts) {
+    if (
+      resolvedAccountId === undefined &&
+      !providerRoute &&
+      plugin.accounts
+    ) {
       try {
         const selected = await resolveSessionAccount({
           sessionId: sessionId ?? instanceId,
@@ -1046,6 +1132,7 @@ async function main(): Promise<void> {
       ...(resolvedAccountId !== undefined
         ? { accountId: resolvedAccountId }
         : {}),
+      ...(providerRoute !== undefined ? { providerRoute } : {}),
       sessionId,
       handoffDir:
         typeof params.handoffDir === "string" ? params.handoffDir : undefined,
@@ -1185,11 +1272,14 @@ async function main(): Promise<void> {
 
         const capabilities =
           initResult?.capabilities ?? plugin.capabilities ?? [];
+        const modelRouting =
+          initResult?.modelRouting ?? plugin.modelRouting ?? [];
         const response: Record<string, unknown> = {
           protocolVersion: PROTOCOL_VERSION,
           capabilities,
           hasCatalog: Boolean(plugin.catalog),
           hasAccounts: Boolean(plugin.accounts),
+          ...(modelRouting.length > 0 ? { modelRouting } : {}),
         };
         if (initResult?.descriptorOverrides) {
           response.descriptorOverrides = initResult.descriptorOverrides;
@@ -1448,6 +1538,7 @@ async function main(): Promise<void> {
           );
         }
         const prompt = requireString(params, "prompt");
+        const providerRoute = parseProviderRoute(params.providerRoute);
         const auxParams: AuxiliaryPromptParams = {
           prompt,
           ...(typeof params.systemPrompt === "string"
@@ -1459,6 +1550,7 @@ async function main(): Promise<void> {
             ? { maxTokens: params.maxTokens }
             : {}),
           ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
+          ...(providerRoute !== undefined ? { providerRoute } : {}),
         };
         return await plugin.auxiliaryPrompt(hostCtx, auxParams, signal);
       }

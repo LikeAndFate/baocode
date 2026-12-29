@@ -476,21 +476,77 @@ class _SessionModelPickerState extends State<SessionModelPicker> {
     final List<ComposerPickerFooter> footers;
     final ValueChanged<KernelOption> onSelected;
     final searchingAll = hasRail && _searchQuery.trim().isNotEmpty;
+    final providers = ModelProviders.current;
+    final defaultByCli = providers.defaultModelsByCli;
+    final defaultBadge = l10n.modelsDefaultBadge;
+
+    KernelOption annotate(
+      KernelOption option, {
+      required String cliId,
+      String? searchCliLabel,
+    }) {
+      final isDefault = defaultByCli[cliId] == option.id;
+      KernelOptionGroup? group = option.group;
+      if (searchCliLabel != null) {
+        if (group == null) {
+          group = KernelOptionGroup(
+            'search:$cliId',
+            searchCliLabel,
+          );
+        } else if (group.label != searchCliLabel) {
+          group = KernelOptionGroup(
+            'search:$cliId:${group.id}',
+            '$searchCliLabel · ${group.label}',
+            warning: group.warning,
+            iconBuilder: group.iconBuilder,
+          );
+        }
+      }
+      if (!isDefault && identical(group, option.group)) return option;
+      return KernelOption(
+        option.id,
+        option.label,
+        option.icon,
+        option.description,
+        caution: option.caution,
+        badge: isDefault ? defaultBadge : option.badge,
+        iconBuilder: option.iconBuilder,
+        group: group,
+      );
+    }
 
     if (searchingAll) {
+      final builtinLabel = railItems
+          .where((item) => item.id == _builtinRailId)
+          .firstOrNull
+          ?.label;
       paneOptions = [
         for (final item in railItems)
           if (item.id == _builtinRailId)
-            ...builtinOptions
+            for (final option in builtinOptions)
+              annotate(
+                option,
+                cliId: builtinProviderId,
+                searchCliLabel: builtinLabel,
+              )
           else
-            ...?pluginOptions[item.id],
+            for (final option in pluginOptions[item.id] ?? const <KernelOption>[])
+              annotate(
+                option,
+                cliId: item.id,
+                searchCliLabel: item.label,
+              ),
       ];
       alwaysShowGroups = paneOptions.any((option) => option.group != null);
       headerNotice = null;
       footers = builtinFooters;
       onSelected = model.onSelected;
     } else if (viewedRailId == _builtinRailId) {
-      paneOptions = hasRail ? builtinOptions : model.options;
+      final rawBuiltin = hasRail ? builtinOptions : model.options;
+      paneOptions = [
+        for (final option in rawBuiltin)
+          annotate(option, cliId: builtinProviderId),
+      ];
       alwaysShowGroups = paneOptions.any(
         (option) =>
             option.group != null && option.group!.id != builtinProviderId,
@@ -501,32 +557,43 @@ class _SessionModelPickerState extends State<SessionModelPicker> {
     } else {
       final pluginId = viewedRailId;
       final rawOptions = pluginOptions[pluginId] ?? const [];
-      final singleDefault =
-          rawOptions.length == 1 &&
-          parsePluginModelRef(rawOptions.first.id)?.modelId ==
-              pluginDefaultModelId;
-      if (singleDefault) {
-        final raw = rawOptions.first;
-        paneOptions = [
-          KernelOption(
-            raw.id,
-            l10n.modelPickerDefaultModel,
-            raw.icon,
-            raw.description,
-            caution: raw.caution,
-            iconBuilder: raw.iconBuilder,
-            group: raw.group,
+      final rawById = <String, KernelOption>{
+        for (final option in rawOptions) option.id: option,
+      };
+      paneOptions = [
+        for (final option in rawOptions)
+          annotate(
+            parsePluginModelRef(option.id)?.modelId == pluginDefaultModelId
+                ? KernelOption(
+                    option.id,
+                    l10n.modelPickerDefaultModel,
+                    option.icon,
+                    option.description,
+                    caution: option.caution,
+                    iconBuilder: option.iconBuilder,
+                    group: option.group,
+                  )
+                : option,
+            cliId: pluginId,
           ),
-        ];
-        onSelected = (option) =>
-            model.onSelected(option.id == raw.id ? raw : option);
-      } else {
-        paneOptions = rawOptions;
-        onSelected = model.onSelected;
-      }
-      alwaysShowGroups = false;
+      ];
+      onSelected = (option) => model.onSelected(rawById[option.id] ?? option);
+      final pluginRecord = manager?.installedById(pluginId);
+      alwaysShowGroups = paneOptions.any(
+        (option) =>
+            option.group != null && option.group!.id != pluginGroupId(pluginId),
+      );
       headerNotice = _buildPluginNotice(context, manager, pluginId);
       footers = [
+        if (pluginRecord?.isTrustedCodexRelay == true)
+          if (SettingsOpener.maybeOf(context) case final open?)
+            (
+              label: ChannelSetup.channelBuild
+                  ? l10n.channelAccountTitle
+                  : l10n.modelsManage,
+              icon: Icons.tune_rounded,
+              onTap: () => open(SettingsSection.models),
+            ),
         if (CustomizeOpener.maybeOf(context) case final open?)
           (
             label: l10n.modelPickerConfigurePlugin,

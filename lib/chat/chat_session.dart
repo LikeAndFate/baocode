@@ -705,6 +705,9 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
               o,
         ];
         if (pluginOptions.isNotEmpty) {
+          final isExplicitRouted =
+              parsePluginRoutedModelRef(rawModel) != null ||
+              effectiveModel.startsWith('@');
           if (wanted.isNotEmpty) {
             final fullRef = pluginModelRef(
               canonicalAgent,
@@ -720,23 +723,28 @@ class ChatSession extends ChangeNotifier implements ChatFeed {
                           parsePluginModelRef(o.id)?.modelId.toLowerCase() ==
                           wanted,
                     )
-                    .firstOrNull ??
-                pluginOptions
-                    .where((o) => o.id.toLowerCase() == wanted)
-                    .firstOrNull ??
-                pluginOptions
-                    .where((o) => o.label.toLowerCase() == wanted)
                     .firstOrNull;
+            if (!isExplicitRouted) {
+              match ??=
+                  pluginOptions
+                      .where((o) => o.id.toLowerCase() == wanted)
+                      .firstOrNull ??
+                  pluginOptions
+                      .where((o) => o.label.toLowerCase() == wanted)
+                      .firstOrNull;
+            }
           }
-          match ??=
-              pluginOptions
-                  .where(
-                    (o) =>
-                        parsePluginModelRef(o.id)?.modelId.toLowerCase() ==
-                        pluginDefaultModelId,
-                  )
-                  .firstOrNull ??
-              pluginOptions.first;
+          if (!isExplicitRouted) {
+            match ??=
+                pluginOptions
+                    .where(
+                      (o) =>
+                          parsePluginModelRef(o.id)?.modelId.toLowerCase() ==
+                          pluginDefaultModelId,
+                    )
+                    .firstOrNull ??
+                pluginOptions.first;
+          }
         } else if (wanted.isNotEmpty &&
             !choice.options.any((o) => parsePluginModelRef(o.id) != null)) {
           // Fallback only for mocked/non-plugin kernels that do not expose

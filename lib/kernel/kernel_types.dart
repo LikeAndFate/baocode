@@ -10,6 +10,7 @@ class KernelOption {
     this.icon,
     this.description, {
     this.caution = false,
+    this.badge,
     this.iconBuilder,
     this.group,
   });
@@ -22,6 +23,9 @@ class KernelOption {
 
   /// Risky to pick (e.g. no permission checks): shown as a warning.
   final bool caution;
+
+  /// Optional subtle trailing badge (e.g. "Default" for a CLI's default model).
+  final String? badge;
 
   /// Drawn in place of [icon], at a size and in a color (a project's own
   /// icon).
@@ -37,10 +41,11 @@ class KernelOption {
       other.label == label &&
       other.description == description &&
       other.caution == caution &&
+      other.badge == badge &&
       other.group == group;
 
   @override
-  int get hashCode => Object.hash(id, label, description, caution, group);
+  int get hashCode => Object.hash(id, label, description, caution, badge, group);
 }
 
 /// Options listed together under a heading, e.g. a provider's models.

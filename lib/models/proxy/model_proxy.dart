@@ -12,12 +12,14 @@ import '../../network/http_timeout.dart';
 import '../../network/tls.dart';
 import '../../usage/usage_capture.dart';
 import '../../usage/usage_ledger.dart';
+import '../../usage/usage_record.dart';
 import '../../usage/usage_trace.dart';
 import '../antigravity/antigravity_accounts_io.dart';
 import '../antigravity/antigravity_api.dart';
 import '../codex/codex_accounts_io.dart';
 import '../codex/codex_api.dart';
 import '../codex/codex_service.dart';
+import '../codex_proxy_grant.dart';
 import '../launch_environment.dart';
 import '../model_provider.dart';
 import '../upstream.dart';
@@ -33,6 +35,36 @@ import 'translate/responses_request.dart';
 import 'translate/responses_response.dart';
 import 'translate/thinking.dart';
 import 'watched_socket.dart';
+
+export '../codex_proxy_grant.dart' show CodexProxyGrant;
+
+class _CodexGrantState {
+  _CodexGrantState({
+    required this.id,
+    required this.token,
+    required this.providerId,
+    required this.providerBaseUrl,
+    required this.allowedEndpoints,
+    this.providerEndpointUrl,
+    this.sessionId,
+    this.parentSessionId,
+    this.workerId,
+    this.workerName,
+    this.purpose = UsageClass.main,
+  });
+
+  final String id;
+  final String token;
+  final String providerId;
+  final String providerBaseUrl;
+  final String? providerEndpointUrl;
+  final Map<String, String> allowedEndpoints;
+  String? sessionId;
+  String? parentSessionId;
+  String? workerId;
+  String? workerName;
+  final UsageClass purpose;
+}
 
 /// Anthropic's Messages API on this machine, in front of the upstreams
 /// that speak OpenAI's: Claude Code is pointed at it
@@ -157,6 +189,7 @@ class ModelProxy {
   Future<HttpServer>? _server;
   WatchedServerSocket? _sockets;
   HttpClient? _client;
+  final Map<String, _CodexGrantState> _codexGrants = {};
 
   /// Where [providerId]'s requests go, the proxy started if not yet.
   Future<ProxyEndpoint> endpoint(String providerId) async {
@@ -165,6 +198,107 @@ class ModelProxy {
       baseUrl: modelProxyUrl(server.port, providerId).toString(),
       token: token,
     );
+  }
+
+  /// Issues a revocable, per-session token scoped to `POST /codex/v1/responses`
+  /// (and `/codex/v1/responses/compact`) for [providerId]. The token cannot be
+  /// used on Claude's `/p/.../v1/messages` routes, and the proxy's global
+  /// [token] cannot be used on `/codex/v1/...`.
+  Future<CodexProxyGrant> openCodexGrant({
+    required String providerId,
+    required String providerBaseUrl,
+    String? providerEndpointUrl,
+    Map<String, String>? allowedEndpoints,
+    String? sessionId,
+    String? parentSessionId,
+    String? workerId,
+    String? workerName,
+    UsageClass purpose = UsageClass.main,
+    String? noProxy,
+  }) async {
+    final server = await (_server ??= _bind());
+    final id = _newToken();
+    final grantToken = _newToken();
+    final resolvedAllowed = <String, String>{};
+    if (allowedEndpoints != null) {
+      resolvedAllowed.addAll(allowedEndpoints);
+    } else if (providerId != builtinProviderId) {
+      if (_provider(providerId) case final found?
+          when found.enabled && !found.protocol.usesAccounts) {
+        for (final model in found.enabledModels) {
+          if (model.kind.generatesImages) continue;
+          if (found.protocolOf(model) != ProviderProtocol.openaiResponses) {
+            continue;
+          }
+          final endpoint = UpstreamUrls.conversation(
+            found.speakingFor(model.id),
+          );
+          if (endpoint != null) {
+            resolvedAllowed[model.id] = endpoint.toString();
+          }
+        }
+      }
+    }
+    _codexGrants[id] = _CodexGrantState(
+      id: id,
+      token: grantToken,
+      providerId: providerId,
+      providerBaseUrl: providerBaseUrl.trim(),
+      providerEndpointUrl: providerEndpointUrl?.trim(),
+      allowedEndpoints: Map.unmodifiable(resolvedAllowed),
+      sessionId: sessionId,
+      parentSessionId: parentSessionId,
+      workerId: workerId,
+      workerName: workerName,
+      purpose: purpose,
+    );
+    return CodexProxyGrant(
+      id: id,
+      baseUrl: 'http://127.0.0.1:${server.port}/codex/v1',
+      token: grantToken,
+      providerId: providerId,
+      providerBaseUrl: providerBaseUrl.trim(),
+      providerEndpointUrl: providerEndpointUrl?.trim(),
+      noProxy: noProxy,
+    );
+  }
+
+  /// Revokes a previously issued [CodexProxyGrant] immediately.
+  void revokeCodexGrant(String grantId) {
+    _codexGrants.remove(grantId);
+  }
+
+  /// Updates session/orchestrator attribution on an active [CodexProxyGrant].
+  bool updateCodexGrantSession(
+    String grantId, {
+    String? sessionId,
+    String? parentSessionId,
+    String? workerId,
+    String? workerName,
+  }) {
+    final grant = _codexGrants[grantId];
+    if (grant == null) return false;
+    if (sessionId != null) grant.sessionId = sessionId;
+    if (parentSessionId != null) grant.parentSessionId = parentSessionId;
+    if (workerId != null) grant.workerId = workerId;
+    if (workerName != null) grant.workerName = workerName;
+    return true;
+  }
+
+  _CodexGrantState? _matchCodexGrant(HttpRequest request) {
+    final bearer = request.headers.value(HttpHeaders.authorizationHeader);
+    final given = switch (bearer) {
+      final value? when value.startsWith('Bearer ') => value.substring(7).trim(),
+      _ => null,
+    };
+    if (given == null || given.isEmpty) return null;
+    _CodexGrantState? matched;
+    for (final grant in _codexGrants.values) {
+      if (_same(given, grant.token)) {
+        matched = grant;
+      }
+    }
+    return matched;
   }
 
   Future<HttpServer> _bind() async {
@@ -195,6 +329,7 @@ class ModelProxy {
   }
 
   Future<void> close() async {
+    _codexGrants.clear();
     final server = await _server;
     _server = null;
     await server?.close(force: true);
@@ -456,13 +591,16 @@ class ModelProxy {
   Future<void> _answer(HttpRequest request) async {
     final slot = _slot!;
     final response = request.response;
+    final segments = request.uri.pathSegments;
+    if (segments.length >= 2 && segments[0] == 'codex' && segments[1] == 'v1') {
+      return _answerCodex(request, response, slot, segments);
+    }
     UsageMeter? meter;
     UsageLedger? ledger;
     try {
       if (!_authorized(request)) {
         return await _fail(response, 401, 'Not this proxy\'s token');
       }
-      final segments = request.uri.pathSegments;
       if (request.method != 'POST' ||
           segments.length < 4 ||
           segments[0] != 'p' ||
@@ -598,6 +736,328 @@ class ModelProxy {
         } else {
           final status = error is TimeoutException ? 504 : 502;
           await _fail(response, status, '$error');
+        }
+      }
+    } finally {
+      final trace = meter?.trace;
+      trace?.finish(
+        response.statusCode,
+        UsageTraceMessage.headersOf(response.headers.forEach),
+      );
+      if (meter?.finish(response.statusCode) case final call?) {
+        ledger?.record(call, trace: trace);
+      }
+      if (meter != null) ledger?.end(meter);
+    }
+  }
+
+  /// Incoming client headers allowed through to an OpenAI Responses upstream
+  /// on `POST /codex/v1/responses`. Never passes client credentials, cookies,
+  /// ChatGPT account headers, or BaoCode internal headers.
+  static const _codexAllowedRequestHeaders = {
+    'accept',
+    'user-agent',
+    'openai-beta',
+    'originator',
+    'version',
+    'session_id',
+    'conversation_id',
+    'x-client-request-id',
+    'x-openai-client-user-agent',
+    'x-codex-beta-features',
+    'x-responsesapi-include-timing-metrics',
+  };
+
+  Future<void> _failOpenAI(
+    HttpResponse response,
+    int status,
+    String message,
+  ) => _json(response, status, {
+    'error': {
+      'message': message,
+      'type': status >= 500 ? 'server_error' : 'invalid_request_error',
+    },
+  });
+
+  Future<void> _answerCodex(
+    HttpRequest request,
+    HttpResponse response,
+    _Slot slot,
+    List<String> segments,
+  ) async {
+    UsageMeter? meter;
+    UsageLedger? ledger;
+    try {
+      final grant = _matchCodexGrant(request);
+      if (grant == null) {
+        return await _failOpenAI(
+          response,
+          401,
+          'Invalid or revoked Codex proxy token',
+        );
+      }
+      final isResponses = segments.length == 3 && segments[2] == 'responses';
+      final isCompact =
+          segments.length == 4 &&
+          segments[2] == 'responses' &&
+          segments[3] == 'compact';
+      if (request.method != 'POST' || (!isResponses && !isCompact)) {
+        return await _failOpenAI(
+          response,
+          404,
+          'No such Codex proxy endpoint: ${request.uri.path}',
+        );
+      }
+      final (text, body) = await _readJson(request, timeout: errorBodyTimeout);
+      if (body is! Map<String, Object?>) {
+        return await _failOpenAI(
+          response,
+          400,
+          'The request is not a JSON object',
+        );
+      }
+      final found = grant.providerId == builtinProviderId
+          ? null
+          : _provider(grant.providerId);
+      if (found == null || !found.enabled || found.protocol.usesAccounts) {
+        return await _failOpenAI(
+          response,
+          403,
+          'Codex relay provider is unavailable: ${grant.providerId}',
+        );
+      }
+      if (found.baseUrl.trim() != grant.providerBaseUrl ||
+          found.endpointUrl?.trim() != grant.providerEndpointUrl) {
+        return await _failOpenAI(
+          response,
+          409,
+          'Provider endpoint changed; restart the Codex session to reconnect.',
+        );
+      }
+      final rawModel = '${body['model'] ?? ''}'.trim();
+      if (rawModel.isEmpty) {
+        return await _failOpenAI(
+          response,
+          403,
+          'Model "$rawModel" is not allowed on this Codex relay route.',
+        );
+      }
+      final info = found.model(rawModel);
+      if (info == null ||
+          !info.enabled ||
+          info.kind.generatesImages ||
+          found.protocolOf(info) != ProviderProtocol.openaiResponses) {
+        return await _failOpenAI(
+          response,
+          403,
+          'Model "$rawModel" is not an enabled OpenAI Responses model on ${found.name}.',
+        );
+      }
+      final provider = found.speakingFor(info.id);
+      final baseEndpoint = UpstreamUrls.conversation(provider);
+      if (baseEndpoint == null) {
+        return await _failOpenAI(
+          response,
+          400,
+          '${provider.name} has no valid OpenAI Responses URL',
+        );
+      }
+      final grantedEndpoint = grant.allowedEndpoints[info.id];
+      if (grantedEndpoint == null ||
+          grantedEndpoint != baseEndpoint.toString()) {
+        return await _failOpenAI(
+          response,
+          409,
+          'Model endpoint changed or was not authorized for this Codex session; restart to reconnect.',
+        );
+      }
+      final url = isCompact
+          ? baseEndpoint.replace(
+              path: baseEndpoint.path.endsWith('/compact')
+                  ? baseEndpoint.path
+                  : '${baseEndpoint.path.replaceFirst(RegExp(r'/+$'), '')}/compact',
+            )
+          : baseEndpoint;
+      final stream = body['stream'] == true;
+      final reasoningEffort = switch (body['reasoning']) {
+        {'effort': final String e} when e.trim().isNotEmpty => e.trim(),
+        _ => null,
+      };
+      final fast = body['service_tier'] == 'priority';
+
+      ledger = _usage?.call();
+      if (ledger != null && ledger.enabled) {
+        final followed = meter = UsageMeter(
+          provider: provider.id,
+          providerName: provider.name,
+          protocol: ProviderProtocol.openaiResponses.name,
+          model: info.id,
+          effort: reasoningEffort,
+          fast: fast,
+          stream: stream,
+          session:
+              grant.sessionId ??
+              request.headers.value('session_id')?.trim(),
+          parentSessionId: grant.parentSessionId,
+          workerId: grant.workerId,
+          workerName: grant.workerName,
+          requestBytes: text.length,
+          info: analyzeResponsesRequest(
+            body,
+            requestClass: grant.purpose,
+            detailed: ledger.detailed,
+          ),
+        );
+        ledger.begin(followed, () => followed.progress);
+        if (ledger.trace) {
+          final trace = UsageTrace(UsageTrace.newId(DateTime.now()))
+            ..asked(
+              method: request.method,
+              url: request.uri.toString(),
+              headers: UsageTraceMessage.headersOf(request.headers.forEach),
+              body: text,
+            );
+          meter.trace = trace;
+          slot.trace = trace;
+        }
+      }
+
+      final outgoing = !provider.promptCacheKey && body.containsKey('prompt_cache_key')
+          ? (Map<String, Object?>.of(body)..remove('prompt_cache_key'))
+          : body;
+      final (payload, encoded) = await _encodeJson(outgoing);
+      final client = await _upstream();
+      final key = await _awaitWhileClient(_key(provider.id));
+      final codexUserAgent = request.headers.value(HttpHeaders.userAgentHeader);
+      final answer = await _sendUpstream(
+        client,
+        url,
+        response,
+        body: encoded,
+        prepare: (upstreamRequest) {
+          upstreamHeaders(provider, key).forEach(upstreamRequest.headers.set);
+          request.headers.forEach((name, values) {
+            final lower = name.toLowerCase();
+            if (_codexAllowedRequestHeaders.contains(lower) &&
+                !_notPassed.contains(lower) &&
+                !UsageHeaders.hintsOnly.contains(lower)) {
+              upstreamRequest.headers.set(name, values);
+            }
+          });
+          // Preserve Codex CLI's own User-Agent when present (unless provider
+          // follows magpie); user-configured custom headers still override below.
+          if (!provider.followsMagpie &&
+              codexUserAgent != null &&
+              codexUserAgent.trim().isNotEmpty) {
+            upstreamRequest.headers.set(
+              HttpHeaders.userAgentHeader,
+              codexUserAgent.trim(),
+            );
+          }
+          customUpstreamHeaders(
+            provider,
+            session: grant.sessionId,
+            model: info.id,
+          ).forEach(upstreamRequest.headers.set);
+          upstreamRequest.headers.contentType = ContentType.json;
+          if (stream &&
+              (upstreamRequest.headers.value(HttpHeaders.acceptHeader) ?? '')
+                  .isEmpty) {
+            upstreamRequest.headers.set(
+              HttpHeaders.acceptHeader,
+              'text/event-stream',
+            );
+          }
+          meter?.trace?.sending(
+            method: 'POST',
+            url: url,
+            headers: UsageTraceMessage.headersOf(upstreamRequest.headers.forEach),
+            body: payload,
+          );
+        },
+      );
+      meter?.answered();
+      meter?.trace?.answered(
+        answer.statusCode,
+        UsageTraceMessage.headersOf(answer.headers.forEach),
+      );
+      if (answer.statusCode >= 400) {
+        final errText = await _readErrorBody(
+          answer,
+          upstreamName: provider.name,
+        );
+        meter?.trace
+          ?..upstreamText(errText)
+          ..passedOn = true;
+        final message = upstreamErrorMessage(answer.statusCode, errText);
+        meter?.fail(message);
+        _onError?.call(provider.id, message);
+        _answerAs(response, answer);
+        response.write(errText);
+        return await response.close();
+      }
+      _onError?.call(provider.id, null);
+      _answerAs(response, answer);
+      final isSse =
+          answer.headers.contentType?.mimeType.toLowerCase() ==
+          'text/event-stream';
+      slot
+        ..headersSent = true
+        ..rawStream = true;
+      response.bufferOutput = false;
+      if (isSse) {
+        final tracker = _ResponsesSseTracker();
+        final watched = watchProgressStream<List<int>>(
+          answer,
+          idleTimeout: streamIdleTimeout,
+          initialTimeout: firstTokenTimeout ?? streamIdleTimeout,
+          isProgress: tracker.feed,
+          cancel: slot.gone,
+          cancelError: () => const _ClientGone(),
+          label: provider.name,
+        );
+        await for (final chunk in watched) {
+          response.add(chunk);
+          meter?.responsesBytes(chunk);
+          await response.flush();
+        }
+        tracker.flush();
+        if (!tracker.sawTerminal) {
+          throw HttpException(
+            '${provider.name} Responses stream ended before terminal event',
+          );
+        }
+        return await response.close();
+      }
+      await for (final chunk in _watchUpstream(
+        answer,
+        upstreamName: provider.name,
+      )) {
+        response.add(chunk);
+        meter?.responsesBytes(chunk);
+        await response.flush();
+      }
+      return await response.close();
+    } on FormatException catch (error) {
+      meter?.fail('The request is not JSON: ${error.message}');
+      await _failOpenAI(
+        response,
+        400,
+        'The request is not JSON: ${error.message}',
+      );
+    } on Object catch (error) {
+      if (slot.left || error is _ClientGone) {
+        meter?.cancel();
+        await response.close().catchError((_) {});
+      } else {
+        debugPrint('Model proxy (codex): $error');
+        meter?.fail('$error');
+        if (slot.headersSent) {
+          // Never emit Anthropic SSE error frames on a Responses stream.
+          await _abortResponse(response);
+        } else {
+          final status = error is TimeoutException ? 504 : 502;
+          await _failOpenAI(response, status, '$error');
         }
       }
     } finally {
@@ -2197,6 +2657,84 @@ class _AnthropicSseTracker {
   }
 }
 
+/// Tracks OpenAI Responses SSE passthrough chunks to distinguish real protocol
+/// progress from keep-alive pings/envelopes and detect streams that close
+/// without a terminal event (`response.completed`, `response.incomplete`,
+/// `response.failed`, `error`, or `[DONE]`).
+class _ResponsesSseTracker {
+  final _utf8 = const Utf8Decoder(allowMalformed: true);
+  final StringBuffer _pending = StringBuffer();
+  late final ByteConversionSink _sink = _utf8.startChunkedConversion(
+    _LineSink(_pending.write),
+  );
+
+  bool sawTerminal = false;
+
+  bool feed(List<int> chunk) {
+    if (chunk.isEmpty) return false;
+    _sink.add(chunk);
+    return _drain(finalFlush: false);
+  }
+
+  void flush() {
+    _sink.close();
+    _drain(finalFlush: true);
+  }
+
+  bool _drain({required bool finalFlush}) {
+    final buffered = _pending.toString();
+    if (buffered.isEmpty) return false;
+    final String toScan;
+    if (finalFlush) {
+      toScan = buffered;
+      _pending.clear();
+    } else {
+      final cut = buffered.lastIndexOf('\n');
+      if (cut < 0) return false;
+      toScan = buffered.substring(0, cut);
+      _pending
+        ..clear()
+        ..write(buffered.substring(cut + 1));
+    }
+    var progress = false;
+    for (final line in const LineSplitter().convert(toScan)) {
+      if (!line.startsWith('data:')) continue;
+      final data = line.substring(5).trim();
+      if (data.isEmpty) continue;
+      if (data == '[DONE]') {
+        sawTerminal = true;
+        progress = true;
+        continue;
+      }
+      if (ModelProxy._isResponsesProgressLine(line)) {
+        progress = true;
+      }
+      if (data.contains('"response.completed"') ||
+          data.contains('"response.incomplete"') ||
+          data.contains('"response.failed"') ||
+          data.contains('"type":"error"') ||
+          data.contains('"type": "error"')) {
+        try {
+          final decoded = jsonDecode(data);
+          if (decoded is Map) {
+            final type = decoded['type'];
+            if (type == 'response.completed' ||
+                type == 'response.incomplete' ||
+                type == 'response.failed' ||
+                type == 'error') {
+              sawTerminal = true;
+              progress = true;
+            }
+          }
+        } on FormatException {
+          // Ignore malformed frame.
+        }
+      }
+    }
+    return progress;
+  }
+}
+
 class _LineSink implements Sink<String> {
   _LineSink(this._write);
 
@@ -2230,6 +2768,10 @@ class _Slot {
 
   /// A 200 `text/event-stream` response has started streaming to the client.
   bool eventsStarted = false;
+
+  /// A non-Anthropic raw passthrough stream is active (abort socket on error
+  /// instead of writing an Anthropic SSE error frame).
+  bool rawStream = false;
 
   /// When Claude Code's connection is closed: it gave up on the request.
   final Future<void>? gone;

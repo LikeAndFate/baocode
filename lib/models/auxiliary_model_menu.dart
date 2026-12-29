@@ -9,8 +9,10 @@ import '../kernel/plugins/kernel_plugin_manager.dart'
         InstalledPluginRecord,
         KernelPluginManager,
         parsePluginModelRef,
+        parsePluginRoutedModelRef,
         pluginDefaultModelId,
-        pluginModelRef;
+        pluginModelRef,
+        pluginRoutedModelRef;
 import '../l10n/l10n.dart';
 import 'model_display_name.dart'
     show
@@ -63,7 +65,9 @@ List<IdeMenuEntry> auxiliaryModelEntries(
     for (final plugin in plugins.enabledPlugins)
       if (plugin.manifest.capabilities.contains(KernelCapability.auxiliary))
         _pluginAuxiliaryEntry(
+          l10n,
           plugins,
+          providers,
           plugin,
           current: current,
           onPick: onPick,
@@ -71,19 +75,24 @@ List<IdeMenuEntry> auxiliaryModelEntries(
 ];
 
 IdeMenuAction _pluginAuxiliaryEntry(
+  AppLocalizations l10n,
   KernelPluginManager plugins,
+  ModelProviders providers,
   InstalledPluginRecord plugin, {
   required String? current,
   required ValueChanged<String?> onPick,
 }) {
   final cached = plugins.cachedModelsOf(plugin.id);
+  final relayProviders = plugin.isTrustedCodexRelay
+      ? providers.codexRelayProviders
+      : const <ModelProvider>[];
   final selected = parsePluginModelRef(current)?.pluginId == plugin.id;
-  if (cached.isEmpty) {
-    final ref = pluginModelRef(plugin.id);
+  final defaultRef = pluginModelRef(plugin.id);
+  if (cached.isEmpty && relayProviders.isEmpty) {
     return IdeMenuAction(
       plugin.manifest.label,
-      checked: current == ref,
-      onSelected: () => onPick(ref),
+      checked: current == defaultRef,
+      onSelected: () => onPick(defaultRef),
     );
   }
   final pluginLabels = resolveModelOptionLabels([
@@ -98,26 +107,67 @@ IdeMenuAction _pluginAuxiliaryEntry(
     plugin.manifest.label,
     checked: selected,
     submenu: [
-      for (final model in cached)
+      if (cached.isEmpty)
         IdeMenuAction(
-          pluginLabels[pluginModelRef(plugin.id, model.id)] ??
-              resolveModelDisplayName(
-                pluginModelRef(plugin.id, model.id),
-                model.label,
+          l10n.modelPickerDefaultModel,
+          checked: current == defaultRef,
+          onSelected: () => onPick(defaultRef),
+        )
+      else
+        for (final model in cached)
+          IdeMenuAction(
+            pluginLabels[pluginModelRef(plugin.id, model.id)] ??
+                resolveModelDisplayName(
+                  pluginModelRef(plugin.id, model.id),
+                  model.label,
+                ),
+            checked: current == pluginModelRef(plugin.id, model.id),
+            onSelected: () => onPick(pluginModelRef(plugin.id, model.id)),
+          ),
+      if (relayProviders.isNotEmpty) const IdeMenuSeparator(),
+      for (final provider in relayProviders)
+        IdeMenuAction(
+          provider.name,
+          checked: parsePluginRoutedModelRef(current)?.providerId == provider.id,
+          submenu: [
+            for (final model in providers.codexRelayModelsOf(provider))
+              IdeMenuAction(
+                resolvedProviderModelLabel(provider, model),
+                checked:
+                    current ==
+                    pluginRoutedModelRef(plugin.id, provider.id, model.id),
+                onSelected: () => onPick(
+                  pluginRoutedModelRef(plugin.id, provider.id, model.id),
+                ),
               ),
-          checked: current == pluginModelRef(plugin.id, model.id),
-          onSelected: () => onPick(pluginModelRef(plugin.id, model.id)),
+          ],
         ),
     ],
   );
 }
 
-String? _pluginModelName(String ref) {
+/// Human-readable label for a `@plugin:` model reference (including Codex
+/// relay references `@plugin:codex/@<provider>/<model>`).
+String? pluginModelDisplayName(String ref, {ModelProviders? providers}) {
   final parsed = parsePluginModelRef(ref);
   if (parsed == null) return null;
   final plugins = KernelPluginManager.current;
   final plugin = plugins?.findByKernelId(parsed.pluginId);
   final pluginLabel = plugin?.manifest.label ?? parsed.pluginId;
+  if (parsePluginRoutedModelRef(ref) case final routed?) {
+    final store = providers ?? ModelProviders.current;
+    final resolved = store.resolveCodexRelayModel(
+      routed.providerId,
+      routed.modelId,
+    );
+    if (resolved != null) {
+      return '${resolved.provider.name} · '
+          '${resolvedProviderModelLabel(resolved.provider, resolved.model)}';
+    }
+    final providerName =
+        store.provider(routed.providerId)?.name ?? routed.providerId;
+    return '$providerName · ${routed.modelId}';
+  }
   if (parsed.modelId == pluginDefaultModelId) return pluginLabel;
   final cached = plugins?.cachedModelsOf(plugin?.id ?? parsed.pluginId);
   final modelLabel = cached
@@ -130,6 +180,8 @@ String? _pluginModelName(String ref) {
   );
   return '$pluginLabel · $displayLabel';
 }
+
+String? _pluginModelName(String ref) => pluginModelDisplayName(ref);
 
 /// [ModelProviders.actionsModel] by name, as its menu shows it; null while
 /// none is picked.

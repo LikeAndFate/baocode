@@ -39,6 +39,7 @@ class _PluginAccountPickerState extends State<PluginAccountPicker> {
 
   String? _activePluginId(KernelPluginManager manager) {
     final rawModel = widget.session.models?.selected.id;
+    if (parsePluginRoutedModelRef(rawModel) != null) return null;
     final ref = parsePluginModelRef(rawModel);
     final candidateId = ref?.pluginId ?? widget.session.kernel.id;
     final record = manager.findByKernelId(candidateId);

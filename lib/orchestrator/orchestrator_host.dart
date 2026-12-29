@@ -112,6 +112,8 @@ abstract final class OrchestratorAgentCatalog {
                   id: rawModelId,
                   label: opt.label,
                   efforts: efforts,
+                  groupId: opt.group?.id ?? '',
+                  groupLabel: opt.group?.label ?? '',
                   isSelected: activeSelected == opt.id,
                   isDefaultForNew: freshDefault == opt.id,
                 ),
@@ -672,6 +674,22 @@ class WorkspaceOrchestratorHost implements OrchestratorHostDelegate {
       !session.canStartPlan &&
       session.canSend;
 
+  /// Whether [agentId] + [modelId] explicitly requests a Codex relay model
+  /// (`@plugin:codex/@<provider>/<model>` or `agentId == 'codex'` with
+  /// `@<provider>/<model>`).
+  static bool isExplicitCodexRelayRef(String agentId, String? modelId) {
+    final raw = modelId?.trim() ?? '';
+    if (raw.isEmpty) return false;
+    if (parsePluginRoutedModelRef(raw) != null) return true;
+    final canonicalAgent = agentId.trim().isNotEmpty
+        ? canonicalOrchestratorAgentId(agentId)
+        : '';
+    if (canonicalAgent == 'codex' && raw.startsWith('@')) {
+      return parsePluginRoutedModelRef(pluginModelRef('codex', raw)) != null;
+    }
+    return false;
+  }
+
   /// Resolves the exact [KernelOption] matching [agentId] + [modelId] inside
   /// [options].
   ///
@@ -700,6 +718,13 @@ class WorkspaceOrchestratorHost implements OrchestratorHostDelegate {
         : canonicalOrchestratorAgentId(sessionKernelId);
 
     if (canonicalAgent.isNotEmpty && canonicalAgent != 'claude-code') {
+      final explicitRouted =
+          parsePluginRoutedModelRef(rawModel) ??
+          (canonicalAgent == 'codex' && effectiveModel.startsWith('@')
+              ? parsePluginRoutedModelRef(
+                  pluginModelRef(canonicalAgent, effectiveModel),
+                )
+              : null);
       final pluginOptions = [
         for (final o in options)
           if (parsePluginModelRef(o.id)?.pluginId.toLowerCase() ==
@@ -707,6 +732,16 @@ class WorkspaceOrchestratorHost implements OrchestratorHostDelegate {
               parsePluginGroupId(o.group?.id)?.toLowerCase() == canonicalAgent)
             o,
       ];
+      if (explicitRouted != null) {
+        final exactRef = pluginRoutedModelRef(
+          canonicalAgent,
+          explicitRouted.providerId,
+          explicitRouted.modelId,
+        ).toLowerCase();
+        return pluginOptions
+            .where((o) => o.id.toLowerCase() == exactRef)
+            .firstOrNull;
+      }
       if (pluginOptions.isNotEmpty) {
         if (wanted.isNotEmpty) {
           final exactRef = pluginModelRef(
@@ -1255,6 +1290,13 @@ class WorkspaceOrchestratorHost implements OrchestratorHostDelegate {
         modelId: targetModel,
         effort: targetEffort.isNotEmpty ? targetEffort : null,
       );
+      if (matched == null && isExplicitCodexRelayRef(targetAgent, targetModel)) {
+        throw OrchestratorGateException(
+          code: 'model_unavailable',
+          message:
+              'Requested Codex relay model "$targetModel" is unavailable.',
+        );
+      }
       final resolvedModel = _stripPluginPrefix(
         matched?.id ?? targetModel,
         targetAgent,
@@ -2445,12 +2487,20 @@ class WorkspaceOrchestratorHost implements OrchestratorHostDelegate {
     }
 
     workspace.rename(replacement, member.name);
-    applyModelSelection(
+    final replacementMatched = applyModelSelection(
       replacement.session,
       agentId: targetAgent,
       modelId: targetModel.isNotEmpty ? targetModel : null,
       effort: targetEffort.isNotEmpty ? targetEffort : null,
     );
+    if (replacementMatched == null &&
+        isExplicitCodexRelayRef(targetAgent, targetModel)) {
+      workspace.delete(replacement);
+      throw OrchestratorGateException(
+        code: 'model_unavailable',
+        message: 'Requested Codex relay model "$targetModel" is unavailable.',
+      );
+    }
     attachWorkerThread(
       member.name,
       replacement,

@@ -151,6 +151,7 @@ class FakeAntigravityPluginManager extends KernelPluginManager {
     String? effort,
     int? maxTokens,
     String? cwd,
+    Map<String, Object?>? providerRoute,
     Future<void>? cancel,
   }) =>
       onAuxiliaryPrompt?.call(

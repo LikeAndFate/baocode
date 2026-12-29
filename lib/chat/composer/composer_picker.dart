@@ -2696,6 +2696,11 @@ class _PickerRow extends StatelessWidget {
                 const SizedBox(width: 10),
                 if (aside) ...[
                   Expanded(child: label),
+                  if (option.badge case final badge? when badge.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: _OptionBadge(badge),
+                    ),
                   if (describes)
                     Padding(
                       padding: const EdgeInsets.only(left: 12, right: 4),
@@ -2709,7 +2714,20 @@ class _PickerRow extends StatelessWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [label, if (describes) description],
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(child: label),
+                            if (option.badge case final badge?
+                                when badge.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 6),
+                                child: _OptionBadge(badge),
+                              ),
+                          ],
+                        ),
+                        if (describes) description,
+                      ],
                     ),
                   ),
                 if (showActions) ...[
@@ -2823,6 +2841,31 @@ class _RowActionButton extends StatelessWidget {
 
 /// A row of the menu, or of the settings: the hover's background behind
 /// [child] while [highlight] is [index], drawn again alone as it moves.
+class _OptionBadge extends StatelessWidget {
+  const _OptionBadge(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: AppColors.accent,
+          fontSize: 10,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    );
+  }
+}
+
 class _Highlighted extends StatelessWidget {
   const _Highlighted({
     required this.index,

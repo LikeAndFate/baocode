@@ -66,6 +66,7 @@ class LinkQuota {
   /// capability or a cached quota snapshot.
   _PluginQuotaRef? _plugin(ChatSession session) {
     final raw = session.selected(KernelChoiceKind.model);
+    if (parsePluginRoutedModelRef(raw) != null) return null;
     final ref = parsePluginModelRef(raw);
     if (ref == null) return null;
     final manager = _plugins();

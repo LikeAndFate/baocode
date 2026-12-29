@@ -7249,6 +7249,27 @@ class AppLocalizationsVi extends AppLocalizations {
   String get modelsDefaultLast => 'Được chọn gần nhất';
 
   @override
+  String get modelsDefaultCli => 'CLI mặc định cho phiên mới';
+
+  @override
+  String get modelsDefaultCliDescription =>
+      'Nếu không thiết lập, phiên mới dùng CLI sử dụng gần nhất.';
+
+  @override
+  String get modelsDefaultCliLast => 'Dùng gần nhất';
+
+  @override
+  String modelsDefaultForCli(String cli) {
+    return 'Mô hình mặc định cho $cli';
+  }
+
+  @override
+  String get modelsDefaultForCliLast => 'Chọn gần nhất trên CLI này';
+
+  @override
+  String get modelsDefaultBadge => 'Mặc định';
+
+  @override
   String modelsChoiceLabel(String label, String value) {
     return '$label: $value';
   }

@@ -5,6 +5,7 @@ import 'package:bao_websearch/bao_websearch.dart';
 import 'package:baocode/models/model_provider.dart';
 import 'package:baocode/models/proxy/model_proxy.dart';
 import 'package:baocode/models/upstream.dart';
+import 'package:baocode/usage/usage_ledger.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// An upstream on this machine: answers each request with [reply], and
@@ -1988,6 +1989,362 @@ void main() {
         geminiSearchSupport.lookup('gm', 'gemini', 'gemini-3-flash'),
         isFalse,
       );
+    });
+  });
+
+  group('Codex Responses proxy route (/codex/v1/responses)', () {
+    late FakeUpstream sharedUpstream;
+    late ModelProxy sharedProxy;
+    late ModelProvider sharedProvider;
+    late UsageLedger ledger;
+    final recordedErrors = <String?>[];
+
+    setUp(() async {
+      recordedErrors.clear();
+      sharedUpstream = await FakeUpstream.start();
+      sharedProvider = ModelProvider(
+        id: 'shared-relay',
+        name: 'Shared Relay',
+        baseUrl: sharedUpstream.base,
+        protocol: ProviderProtocol.openaiResponses,
+        headers: const {'X-Tenant': 'team-{{ANTHROPIC_MODEL}}'},
+        models: const [
+          ProviderModel(id: 'gpt-5.4'),
+          ProviderModel(id: 'gpt-5.4-mini'),
+          ProviderModel(id: 'disabled-model', enabled: false),
+          ProviderModel(
+            id: 'claude-sonnet',
+            protocol: ProviderProtocol.anthropic,
+          ),
+        ],
+      );
+      ledger = UsageLedger(MemoryUsageStorage())..enabled = true;
+      sharedProxy = ModelProxy(
+        provider: (id) => id == sharedProvider.id ? sharedProvider : null,
+        key: (_) async => 'sk-real-upstream-secret',
+        onError: (_, error) => recordedErrors.add(error),
+        usage: () => ledger,
+        token: 'claude-global-tok',
+      );
+    });
+
+    tearDown(() async {
+      await sharedProxy.close();
+      await sharedUpstream.close();
+    });
+
+    test('serves Claude Messages and Codex Responses concurrently on the same URL and Key with isolated tokens and usage', () async {
+      sharedUpstream.reply = (body) {
+        final model = (body as Map)['model'];
+        return (200, [
+          'event: response.output_text.delta',
+          'data: {"type":"response.output_text.delta","delta":"hello from $model"}',
+          '',
+          'event: response.completed',
+          'data: {"type":"response.completed","response":{"id":"resp_1","model":"$model","status":"completed","service_tier":"priority","usage":{"input_tokens":1000,"output_tokens":200,"input_tokens_details":{"cached_tokens":400},"output_tokens_details":{"reasoning_tokens":50}}}}',
+          '',
+        ]);
+      };
+
+      final grant = await sharedProxy.openCodexGrant(
+        providerId: sharedProvider.id,
+        providerBaseUrl: sharedProvider.baseUrl,
+        sessionId: 'sess-codex-1',
+      );
+      final claudeEndpoint = await sharedProxy.endpoint(sharedProvider.id);
+
+      // 1. Global Claude token is rejected on /codex/v1/responses; Codex grant token is rejected on /p/.../v1/messages.
+      final wrongForCodex = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'gpt-5.4', 'stream': true, 'input': 'hi'},
+        headers: {'authorization': 'Bearer ${claudeEndpoint.token}'},
+      );
+      expect(wrongForCodex.status, 401);
+
+      final wrongForClaude = await post(
+        Uri.parse('${claudeEndpoint.baseUrl}/v1/messages'),
+        {
+          'model': 'gpt-5.4',
+          'stream': true,
+          'messages': [
+            {'role': 'user', 'content': 'hi'},
+          ],
+        },
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(wrongForClaude.status, 401);
+
+      // 2. Concurrent Claude CLI (translated Messages) + Codex CLI (native Responses passthrough) on same relay.
+      final (claudeAns, codexAns) = await (
+        post(
+          Uri.parse('${claudeEndpoint.baseUrl}/v1/messages'),
+          {
+            'model': 'gpt-5.4',
+            'stream': true,
+            'messages': [
+              {'role': 'user', 'content': 'hi claude'},
+            ],
+          },
+          headers: {'authorization': 'Bearer ${claudeEndpoint.token}'},
+        ),
+        post(
+          Uri.parse('${grant.baseUrl}/responses'),
+          {
+            'model': 'gpt-5.4-mini',
+            'stream': true,
+            'input': 'hi codex',
+            'reasoning': {'effort': 'high'},
+            'service_tier': 'priority',
+            'prompt_cache_key': 'pk-1',
+          },
+          headers: {
+            'authorization': 'Bearer ${grant.token}',
+            'user-agent': 'codex_cli_rs/0.177.0',
+            'originator': 'codex-tui',
+            'cookie': 'session=secret-cookie',
+            'chatgpt-account-id': 'acct-leak',
+          },
+        ),
+      ).wait;
+
+      expect(claudeAns.status, 200);
+      expect(codexAns.status, 200);
+      expect(codexAns.text, contains('hello from gpt-5.4-mini'));
+
+      // Inspect the Codex upstream request: real Bearer injected, Codex UA & originator preserved, cookie/account stripped.
+      final codexReq = sharedUpstream.requests.firstWhere(
+        (r) => (r.body as Map?)?['model'] == 'gpt-5.4-mini',
+      );
+      expect(codexReq.path, '/v1/responses');
+      expect(codexReq.headers['authorization'], 'Bearer sk-real-upstream-secret');
+      expect(codexReq.headers['user-agent'], 'codex_cli_rs/0.177.0');
+      expect(codexReq.headers['originator'], 'codex-tui');
+      expect(codexReq.headers['x-tenant'], 'team-gpt-5.4-mini');
+      expect(codexReq.headers['cookie'], isNull);
+      expect(codexReq.headers['chatgpt-account-id'], isNull);
+
+      // UsageLedger recorded exactly once for Codex with net input (1000 - 400 = 600), cacheRead 400, output 200, reasoning 50.
+      ledger.flush();
+      final codexCalls = await ledger.ofSession('sess-codex-1');
+      expect(codexCalls, hasLength(1));
+      expect(codexCalls.single.model, 'gpt-5.4-mini');
+      expect(codexCalls.single.input, 600);
+      expect(codexCalls.single.cacheRead, 400);
+      expect(codexCalls.single.output, 200);
+      expect(codexCalls.single.reasoning, 50);
+      expect(codexCalls.single.effort, 'high');
+      expect(codexCalls.single.fast, isTrue);
+
+      // 3. Rejects disabled, non-Responses, unknown, and cross-provider models.
+      for (final badModel in [
+        'disabled-model',
+        'claude-sonnet',
+        'unknown-model',
+        '@other/gpt-5.4',
+      ]) {
+        final res = await post(
+          Uri.parse('${grant.baseUrl}/responses'),
+          {'model': badModel, 'stream': true, 'input': 'hi'},
+          headers: {'authorization': 'Bearer ${grant.token}'},
+        );
+        expect(res.status, 403, reason: 'Expected 403 for $badModel');
+      }
+
+      // 4. Rejects requests after baseUrl changes (409) and after grant revocation (401).
+      sharedProvider = sharedProvider.copyWith(
+        baseUrl: 'http://127.0.0.1:9999/v1',
+      );
+      final staleRes = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'gpt-5.4', 'stream': true, 'input': 'hi'},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(staleRes.status, 409);
+
+      sharedProxy.revokeCodexGrant(grant.id);
+      final revokedRes = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'gpt-5.4', 'stream': true, 'input': 'hi'},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(revokedRes.status, 401);
+    });
+
+    test('strips prompt_cache_key when disabled on provider and handles Anthropic provider with per-model Responses', () async {
+      sharedProvider = ModelProvider(
+        id: 'shared-relay',
+        name: 'Mixed Relay',
+        baseUrl: sharedUpstream.base,
+        protocol: ProviderProtocol.anthropic,
+        auth: ProviderAuth.apiKey,
+        promptCacheKey: false,
+        models: const [
+          ProviderModel(id: 'claude-opus'),
+          ProviderModel(
+            id: 'gpt-5.4',
+            protocol: ProviderProtocol.openaiResponses,
+          ),
+        ],
+      );
+      sharedUpstream.reply = (_) => (200, [
+        '{"id":"resp_2","model":"gpt-5.4","status":"completed","usage":{"input_tokens":100,"output_tokens":20}}',
+      ]);
+      final grant = await sharedProxy.openCodexGrant(
+        providerId: sharedProvider.id,
+        providerBaseUrl: sharedProvider.baseUrl,
+        sessionId: 'sess-mixed',
+      );
+      final res = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {
+          'model': 'gpt-5.4',
+          'stream': false,
+          'input': 'hi',
+          'prompt_cache_key': 'should-be-stripped',
+        },
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(res.status, 200);
+      final sent = sharedUpstream.requests.single;
+      // Uses Bearer for OpenAI Responses even when parent Anthropic provider uses x-api-key.
+      expect(sent.headers['authorization'], 'Bearer sk-real-upstream-secret');
+      expect(sent.headers['x-api-key'], isNull);
+      expect((sent.body as Map).containsKey('prompt_cache_key'), isFalse);
+    });
+
+    test('accepts configured literal @vendor/team/model and team/model, rejects per-model endpoint drift, and forwards /compact', () async {
+      final secondUpstream = await FakeUpstream.start();
+      addTearDown(secondUpstream.close);
+
+      sharedProvider = ModelProvider(
+        id: 'shared-relay',
+        name: 'Shared Relay',
+        baseUrl: sharedUpstream.base,
+        protocol: ProviderProtocol.openaiResponses,
+        models: const [
+          ProviderModel(id: 'gpt-5.4'),
+          ProviderModel(id: '@vendor/team/model'),
+          ProviderModel(id: 'team/model'),
+        ],
+      );
+      sharedUpstream.reply = (_) => (
+        200,
+        ['{"id":"resp_ok","model":"gpt-5.4","status":"completed"}'],
+      );
+
+      final grant = await sharedProxy.openCodexGrant(
+        providerId: sharedProvider.id,
+        providerBaseUrl: sharedProvider.baseUrl,
+        sessionId: 'sess-codex-compat',
+      );
+
+      // 1. Literal @vendor/team/model and ordinary team/model both succeed.
+      for (final modelId in ['@vendor/team/model', 'team/model']) {
+        final res = await post(
+          Uri.parse('${grant.baseUrl}/responses'),
+          {'model': modelId, 'stream': false, 'input': 'hi'},
+          headers: {'authorization': 'Bearer ${grant.token}'},
+        );
+        expect(res.status, 200, reason: 'Expected 200 for $modelId');
+      }
+
+      // 2. 401 and 429 upstream statuses pass through intact.
+      for (final status in [401, 429]) {
+        sharedUpstream.reply = (_) => (
+          status,
+          ['{"error":{"message":"upstream-$status"}}'],
+        );
+        final res = await post(
+          Uri.parse('${grant.baseUrl}/responses'),
+          {'model': 'gpt-5.4', 'stream': false, 'input': 'hi'},
+          headers: {'authorization': 'Bearer ${grant.token}'},
+        );
+        expect(res.status, status);
+      }
+
+      // 3. POST /codex/v1/responses/compact forwards to /v1/responses/compact.
+      sharedUpstream.reply = (_) => (
+        200,
+        ['{"id":"resp_compact","model":"gpt-5.4","status":"completed"}'],
+      );
+      final compactRes = await post(
+        Uri.parse('${grant.baseUrl}/responses/compact'),
+        {'model': 'gpt-5.4', 'input': 'compact me'},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(compactRes.status, 200);
+      expect(sharedUpstream.requests.last.path, '/v1/responses/compact');
+
+      // 4. Changing a single model's custom endpointUrl invalidates old grant
+      //    with 409 and sends zero requests to the new endpoint.
+      sharedProvider = sharedProvider.copyWith(
+        models: [
+          ProviderModel(
+            id: 'gpt-5.4',
+            endpointUrl: '${secondUpstream.base}/responses',
+          ),
+          const ProviderModel(id: '@vendor/team/model'),
+          const ProviderModel(id: 'team/model'),
+        ],
+      );
+      final driftRes = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'gpt-5.4', 'stream': false, 'input': 'hi'},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(driftRes.status, 409);
+      expect(secondUpstream.requests, isEmpty);
+
+      // Unchanged sibling model on the same grant remains usable.
+      final siblingRes = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'team/model', 'stream': false, 'input': 'hi'},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(siblingRes.status, 200);
+    });
+
+    test('preserves split UTF-8 SSE frames, tool calls, and single usage record on native Responses stream', () async {
+      final rawServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => rawServer.close(force: true));
+      sharedProvider = sharedProvider.copyWith(
+        baseUrl: 'http://127.0.0.1:${rawServer.port}/v1',
+      );
+      final grant = await sharedProxy.openCodexGrant(
+        providerId: sharedProvider.id,
+        providerBaseUrl: sharedProvider.baseUrl,
+        sessionId: 'sess-sse-utf8',
+      );
+
+      const sseBody =
+          'data: {"type":"response.output_text.delta","delta":"测试"}\r\n\r\n'
+          'data: {"type":"response.output_item.done","item":{"type":"function_call","name":"fn"}}\n\n'
+          'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":6,"output_tokens":3}}}\n\n';
+      rawServer.listen((req) async {
+        await req.drain<void>();
+        req.response.headers.contentType = ContentType('text', 'event-stream');
+        req.response.bufferOutput = false;
+        final bytes = utf8.encode(sseBody);
+        final cut = bytes.indexOf(0xe6) + 1;
+        req.response.add(bytes.sublist(0, cut));
+        await req.response.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+        req.response.add(bytes.sublist(cut));
+        await req.response.close();
+      });
+
+      final res = await post(
+        Uri.parse('${grant.baseUrl}/responses'),
+        {'model': 'gpt-5.4', 'input': 'test', 'stream': true},
+        headers: {'authorization': 'Bearer ${grant.token}'},
+      );
+      expect(res.status, 200);
+      expect(res.text, sseBody);
+      ledger.flush();
+      final records = await ledger.ofSession('sess-sse-utf8');
+      expect(records, hasLength(1));
+      expect(records.single.input, 6);
+      expect(records.single.output, 3);
     });
   });
 }

@@ -5,6 +5,7 @@ import 'package:baocode/kernel/agent_kernel.dart';
 import 'package:baocode/kernel/plugins/plugin_icon_io.dart'
     show isMonochromeSvg;
 import 'package:baocode/kernel/plugins/plugin_manifest.dart';
+import 'package:baocode/kernel/plugins/plugin_model_ref.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:vector_graphics_compiler/vector_graphics_compiler.dart' as vgc;
@@ -620,5 +621,84 @@ void main() {
         expect(encoded, isNotEmpty, reason: '$id/$rel encoded empty bytes');
       }
     }
+  });
+
+  group('modelRouting manifest and routed plugin model refs', () {
+    test('parses, serializes, and validates baocode.modelRouting and trust gate', () {
+      final manifest = KernelPluginManifest.parse(
+        validPkg(
+          baocodeOverrides: {
+            'id': 'codex',
+            'modelRouting': ['openai-responses', 'openai-responses'],
+          },
+        ),
+      );
+      expect(manifest.modelRouting, ['openai-responses']);
+      expect(manifest.supportsModelRouting('openai-responses'), isTrue);
+      expect(manifest.supportsModelRouting('anthropic'), isFalse);
+
+      final roundTripped = KernelPluginManifest.fromJson(manifest.toJson());
+      expect(roundTripped.modelRouting, ['openai-responses']);
+
+      expect(
+        () => KernelPluginManifest.parse(
+          validPkg(baocodeOverrides: {'modelRouting': 'openai-responses'}),
+        ),
+        throwsFormatException,
+      );
+
+      final trusted = InstalledPluginRecord(
+        id: 'codex',
+        name: '@baocode/kernel-codex',
+        version: '0.2.11',
+        source: 'bundled:codex',
+        enabled: true,
+        installedAt: DateTime(2026),
+        manifest: manifest,
+      );
+      expect(trusted.isTrustedCodexRelay, isTrue);
+
+      final linked = InstalledPluginRecord(
+        id: 'codex',
+        name: '@baocode/kernel-codex',
+        version: '0.2.11',
+        source: 'bundled:codex',
+        enabled: true,
+        installedAt: DateTime(2026),
+        manifest: manifest,
+        linkedPath: '/tmp/dev-codex',
+      );
+      expect(linked.isTrustedCodexRelay, isFalse);
+
+      final thirdParty = InstalledPluginRecord(
+        id: 'codex',
+        name: 'custom-codex',
+        version: '1.0.0',
+        source: 'npm:custom-codex',
+        enabled: true,
+        installedAt: DateTime(2026),
+        manifest: manifest,
+      );
+      expect(thirdParty.isTrustedCodexRelay, isFalse);
+    });
+
+    test('encodes and parses routed plugin model refs and provider group ids', () {
+      final ref = pluginRoutedModelRef('codex', 'relay-1', 'openai/gpt-5.4');
+      expect(ref, '@plugin:codex/@relay-1/openai/gpt-5.4');
+      final parsed = parsePluginRoutedModelRef(ref);
+      expect(parsed, isNotNull);
+      expect(parsed!.pluginId, 'codex');
+      expect(parsed.providerId, 'relay-1');
+      expect(parsed.modelId, 'openai/gpt-5.4');
+      expect(parsePluginRoutedModelRef(pluginModelRef('codex', 'gpt-5.4')), isNull);
+
+      final groupId = pluginProviderGroupId('codex', 'relay-1');
+      expect(groupId, 'plugin:codex:provider:relay-1');
+      expect(parsePluginGroupId(groupId), 'codex');
+      expect(parsePluginProviderGroupId(groupId), (
+        pluginId: 'codex',
+        providerId: 'relay-1',
+      ));
+    });
   });
 }

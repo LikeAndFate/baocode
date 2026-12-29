@@ -10,6 +10,7 @@ import '../network/network_proxy_io.dart';
 import '../platform/data_dir.dart';
 import '../network/tls.dart';
 import '../usage/usage_ledger.dart';
+import '../usage/usage_record.dart' show UsageClass;
 import '../workspace/editor_launcher.dart';
 import 'antigravity/antigravity_accounts_io.dart';
 import 'antigravity/antigravity_signatures_io.dart';
@@ -299,6 +300,51 @@ Future<Map<String, String>> providerLaunchEnvironment(
     recordUsage: recordUsage,
   );
 }
+
+Future<CodexProxyGrant> openCodexProxyGrant(
+  ModelProvider provider, {
+  String? sessionId,
+  String? parentSessionId,
+  String? workerId,
+  String? workerName,
+  UsageClass purpose = UsageClass.main,
+}) async {
+  final route = await NetworkProxy.instance.resolve();
+  final localNoProxy = {
+    if (!route.direct && route.noProxy.trim().isNotEmpty)
+      for (final entry in route.noProxy.split(','))
+        if (entry.trim().isNotEmpty) entry.trim(),
+    '127.0.0.1',
+    'localhost',
+  }.join(',');
+  return _proxy.openCodexGrant(
+    providerId: provider.id,
+    providerBaseUrl: provider.baseUrl,
+    providerEndpointUrl: provider.endpointUrl,
+    sessionId: sessionId,
+    parentSessionId: parentSessionId,
+    workerId: workerId,
+    workerName: workerName,
+    purpose: purpose,
+    noProxy: localNoProxy,
+  );
+}
+
+void revokeCodexProxyGrant(String grantId) => _proxy.revokeCodexGrant(grantId);
+
+bool updateCodexProxyGrantSession(
+  String grantId, {
+  String? sessionId,
+  String? parentSessionId,
+  String? workerId,
+  String? workerName,
+}) => _proxy.updateCodexGrantSession(
+  grantId,
+  sessionId: sessionId,
+  parentSessionId: parentSessionId,
+  workerId: workerId,
+  workerName: workerName,
+);
 
 Future<void> stopModelProxy() async {
   _codex.close();

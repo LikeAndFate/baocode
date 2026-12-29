@@ -1997,6 +1997,46 @@ class IoKernelPluginManager extends KernelPluginManager {
     return (null, null);
   }
 
+  /// Returns the currently tracked local [PluginProcess] for [id], if any.
+  PluginProcess? runningLocalProcessOf(String id) => _processes[_canonicalId(id)];
+
+  @override
+  Future<bool> verifyModelRouting(String id, String protocolId) async {
+    await ready;
+    if (_disposed) return false;
+    final record = _find(id);
+    if (record == null || !record.enabled || !record.isTrustedCodexRelay) {
+      return false;
+    }
+    if (!record.manifest.supportsModelRouting(protocolId)) return false;
+    try {
+      await _ensureLocalRuntimeIfNeeded(record.id);
+      if (_disposed) return false;
+      final current = _find(record.id);
+      if (current == null ||
+          !current.enabled ||
+          !current.isTrustedCodexRelay ||
+          !current.manifest.supportsModelRouting(protocolId)) {
+        return false;
+      }
+      final process = _processForScope(current, null);
+      if (process == null) return false;
+      await process.ensureStarted();
+      if (_disposed) return false;
+      final after = _find(record.id);
+      if (after == null ||
+          !after.enabled ||
+          !after.isTrustedCodexRelay ||
+          !after.manifest.supportsModelRouting(protocolId)) {
+        return false;
+      }
+      if (!identical(_processes[record.id], process)) return false;
+      return process.modelRouting.contains(protocolId);
+    } on Object {
+      return false;
+    }
+  }
+
   @override
   Future<String?> auxiliaryPrompt(
     String id, {
@@ -2006,20 +2046,45 @@ class IoKernelPluginManager extends KernelPluginManager {
     String? effort,
     int? maxTokens,
     String? cwd,
+    Map<String, Object?>? providerRoute,
     Future<void>? cancel,
   }) async {
     final (host, scopedCwd) = _resolveScope(cwd);
+    if (providerRoute != null && host != null) return null;
     if (host == null) await ready;
     if (_disposed) return null;
     final record = _find(id);
     if (record == null || !record.enabled) return null;
+    if (providerRoute != null &&
+        (!record.isTrustedCodexRelay ||
+            !record.manifest.supportsModelRouting('openai-responses'))) {
+      return null;
+    }
     try {
       if (host == null) await _ensureLocalRuntimeIfNeeded(record.id);
       if (_disposed) return null;
       final current = _find(record.id);
       if (current == null || !current.enabled) return null;
+      if (providerRoute != null &&
+          (!current.isTrustedCodexRelay ||
+              !current.manifest.supportsModelRouting('openai-responses'))) {
+        return null;
+      }
       final process = _processForScope(current, host);
       if (process == null) return null;
+      if (providerRoute != null) {
+        await process.ensureStarted();
+        if (_disposed) return null;
+        final after = _find(record.id);
+        if (after == null ||
+            !after.enabled ||
+            !after.isTrustedCodexRelay ||
+            !after.manifest.supportsModelRouting('openai-responses') ||
+            !identical(_processes[record.id], process) ||
+            !process.modelRouting.contains('openai-responses')) {
+          return null;
+        }
+      }
       final res = await process.auxiliaryPrompt(
         prompt: prompt,
         systemPrompt: systemPrompt,
@@ -2027,6 +2092,7 @@ class IoKernelPluginManager extends KernelPluginManager {
         effort: effort,
         maxTokens: maxTokens,
         cwd: scopedCwd,
+        providerRoute: providerRoute,
         cancel: cancel,
       );
       return res?.text;

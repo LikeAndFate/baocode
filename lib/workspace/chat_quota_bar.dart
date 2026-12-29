@@ -201,9 +201,9 @@ class _ChatQuotaBarState extends State<ChatQuotaBar>
   _PluginQuotaTarget? get _pluginTarget {
     final manager = _plugins;
     if (manager == null) return null;
-    final ref = parsePluginModelRef(
-      widget.session.selected(KernelChoiceKind.model),
-    );
+    final raw = widget.session.selected(KernelChoiceKind.model);
+    if (parsePluginRoutedModelRef(raw) != null) return null;
+    final ref = parsePluginModelRef(raw);
     if (ref == null) return null;
     // Plugins run locally on desktop even for remote SSH/WSL projects.
     const String? host = null;

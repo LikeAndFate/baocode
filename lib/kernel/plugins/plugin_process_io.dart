@@ -229,7 +229,11 @@ class PluginProcess {
   Timer? _idleTimer;
   int _generation = 0;
   int _negotiatedProtocolVersion = 1;
+  Set<String> _negotiatedModelRouting = const {};
   PluginHostInfo? _activeHostInfo;
+
+  /// Runtime-confirmed model routing protocols reported by `initialize`.
+  Set<String> get modelRouting => _negotiatedModelRouting;
 
   final Map<String, PluginSessionHooks> _sessions = {};
   final ListQueue<String> _logBuffer = ListQueue();
@@ -478,6 +482,14 @@ class PluginProcess {
         if (result['capabilities'] case final List rawCaps) {
           final parsed = KernelPluginManifest.parseCapabilities(rawCaps);
           if (parsed.isNotEmpty) _onCapabilities?.call(parsed);
+        }
+        if (result['modelRouting'] case final List rawRouting) {
+          _negotiatedModelRouting = Set.unmodifiable({
+            for (final item in rawRouting)
+              if (item is String && item.trim().isNotEmpty) item.trim(),
+          });
+        } else {
+          _negotiatedModelRouting = const {};
         }
       }
     } on Object catch (error) {
@@ -984,6 +996,7 @@ class PluginProcess {
     String? effort,
     int? maxTokens,
     String? cwd,
+    Map<String, Object?>? providerRoute,
     Future<void>? cancel,
     Duration? timeout,
   }) async {
@@ -996,6 +1009,7 @@ class PluginProcess {
         'effort': ?effort,
         'maxTokens': ?maxTokens,
         'cwd': ?cwd,
+        'providerRoute': ?providerRoute,
       },
       timeout,
       cancel,

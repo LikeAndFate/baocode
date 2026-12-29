@@ -725,12 +725,19 @@ abstract final class SessionTools {
                 await _opened(thread);
               }
               final session = thread.session;
-              bridge!.selectModelForAgent(
+              final modelMatched = bridge!.selectModelForAgent(
                 session,
                 plan.agentId,
                 plan.model,
                 effort: plan.effort,
               );
+              if (!modelMatched) {
+                workspace.delete(thread);
+                throw StateError(
+                  'Requested Codex relay model "${plan.model}" is unavailable '
+                  'for ${plan.agentId}.',
+                );
+              }
               workspace.rename(thread, plan.assignedName);
               await bridge.onWorkerSpawned(
                 callerSessionId: call.sessionId ?? plan.parentSessionId,

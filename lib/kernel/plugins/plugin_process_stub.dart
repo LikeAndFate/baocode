@@ -118,6 +118,8 @@ class PluginProcess {
   final String entryPath;
 
   bool get isRunning => false;
+
+  Set<String> get modelRouting => const {};
   int get negotiatedProtocolVersion => 1;
   PluginHostInfo? get hostInfo => null;
   int get activeInstances => 0;
@@ -196,6 +198,7 @@ class PluginProcess {
     String? effort,
     int? maxTokens,
     String? cwd,
+    Map<String, Object?>? providerRoute,
     Future<void>? cancel,
     Duration? timeout,
   }) => _unsupported();

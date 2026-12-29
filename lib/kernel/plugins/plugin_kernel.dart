@@ -369,6 +369,21 @@ class PluginKernel
   /// Sets [model]'s fast-mode value directly (idempotent; does not toggle).
   void setFast(String model, String id) => _fast.selectValue(model, id);
 
+  /// Selects [id] as the active model and awaits the plugin's `session/select`
+  /// acknowledgement when the session is already created.
+  Future<void> selectModel(String id) async {
+    _model.reported = id;
+    _pendingSettings['model'] = id;
+    _pendingSelects['model'] = (id: id, model: null);
+    emitInfoChanged();
+    if (_disposed || !_created) return;
+    await process.request('session/select', {
+      'instanceId': instanceId,
+      'kind': 'model',
+      'id': id,
+    });
+  }
+
   void _select(String kind, String id) {
     _pendingSettings[kind] = id;
     _pendingSelects[kind] = (id: id, model: null);

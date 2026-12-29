@@ -1549,4 +1549,159 @@ describe("kernels/host runner", () => {
     await harness.request("shutdown");
     expect(await harness.proc.exited).toBe(0);
   });
+
+  test("validates loopback providerRoute, advertises modelRouting, skips account selection, and forwards to session & auxiliaryPrompt", async () => {
+    const dir = makeTempDir();
+    const entry = join(dir, "relay-plugin.ts");
+    writeFileSync(
+      entry,
+      `
+import { defineKernel } from "@baocode/kernel-sdk";
+
+let accountSelected = 0;
+export default defineKernel({
+  capabilities: ["model", "auxiliary", "accounts"],
+  modelRouting: ["openai-responses"],
+  accounts: {
+    async list() {
+      return { activeAccountId: "acct-1", balanceStrategy: "manual", accounts: [{ id: "acct-1", label: "OAuth", enabled: true, status: "ready" }] };
+    },
+    async selectAccount() {
+      accountSelected++;
+      return { accountId: "acct-1" };
+    },
+  },
+  async auxiliaryPrompt(_ctx, params) {
+    return { text: JSON.stringify({ model: params.model, route: params.providerRoute }) };
+  },
+  createSession(ctx) {
+    return {
+      async send(turn, emit) {
+        emit.turnStarted(turn.id);
+        emit.itemCompleted("t1", { t: "text", text: JSON.stringify({ accountId: ctx.accountId ?? null, route: ctx.providerRoute ?? null, accountSelected }) });
+        emit.turnEnded(turn.id);
+      },
+    };
+  },
+});
+`,
+    );
+
+    const harness = new RunnerHarness({
+      pluginDir: dir,
+      entry: "./relay-plugin.ts",
+      sdkPath: SDK_TS,
+      acpPath: ACP_TS,
+    });
+    const init = (await harness.request("initialize", {
+      protocolVersion: 2,
+      appVersion: "1.0.0",
+      platform: process.platform,
+      arch: process.arch,
+      dataDir: dir,
+      pluginDataDir: dir,
+      locale: "en",
+      config: {},
+      secrets: {},
+    })) as Record<string, unknown>;
+    expect(init.modelRouting).toEqual(["openai-responses"]);
+
+    // Rejects non-loopback providerRoute URL.
+    await expect(
+      harness.request("session/create", {
+        instanceId: "bad-url",
+        providerRoute: {
+          providerId: "relay",
+          baseUrl: "https://evil.example/v1",
+          apiKey: "tok",
+          wireApi: "responses",
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Rejects specifying both accountId and providerRoute.
+    await expect(
+      harness.request("session/create", {
+        instanceId: "both",
+        accountId: "acct-1",
+        providerRoute: {
+          providerId: "relay",
+          baseUrl: "http://127.0.0.1:43210/codex/v1",
+          apiKey: "tok",
+          wireApi: "responses",
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Valid loopback route bypasses account selection and delivers providerRoute.
+    await harness.request("session/create", {
+      instanceId: "ok-relay",
+      model: "gpt-5.4",
+      providerRoute: {
+        providerId: "my-relay",
+        providerName: "My Relay",
+        baseUrl: "http://127.0.0.1:43210/codex/v1",
+        apiKey: "scoped-token-123",
+        wireApi: "responses",
+        noProxy: "127.0.0.1,localhost",
+      },
+    });
+    await harness.request("session/send", {
+      instanceId: "ok-relay",
+      turn: { id: "turn-1", text: "hi" },
+    });
+    const deadline = Date.now() + 2_000;
+    let textEvent = harness.notifications.find(
+      (n) =>
+        n.method === "session/event" &&
+        (n.params as Record<string, unknown>).instanceId === "ok-relay" &&
+        ((n.params as Record<string, unknown>).event as Record<string, unknown>)?.type ===
+          "itemCompleted",
+    );
+    while (!textEvent && Date.now() < deadline) {
+      await Bun.sleep(10);
+      textEvent = harness.notifications.find(
+        (n) =>
+          n.method === "session/event" &&
+          (n.params as Record<string, unknown>).instanceId === "ok-relay" &&
+          ((n.params as Record<string, unknown>).event as Record<string, unknown>)?.type ===
+            "itemCompleted",
+      );
+    }
+    expect(textEvent).toBeDefined();
+    const payload = JSON.parse(
+      String(
+        (
+          ((textEvent!.params as Record<string, unknown>).event as Record<string, unknown>)
+            .item as Record<string, unknown>
+        ).text,
+      ),
+    ) as { accountId: string | null; route: Record<string, unknown> | null; accountSelected: number };
+    expect(payload.accountId).toBeNull();
+    expect(payload.accountSelected).toBe(0);
+    expect(payload.route?.providerId).toBe("my-relay");
+    expect(payload.route?.baseUrl).toBe("http://127.0.0.1:43210/codex/v1");
+    expect(payload.route?.apiKey).toBe("scoped-token-123");
+
+    // Auxiliary prompt also receives providerRoute.
+    const aux = (await harness.request("plugin/auxiliaryPrompt", {
+      prompt: "title",
+      model: "gpt-5.4-mini",
+      providerRoute: {
+        providerId: "my-relay",
+        baseUrl: "http://127.0.0.1:43210/codex/v1",
+        apiKey: "aux-token-456",
+        wireApi: "responses",
+      },
+    })) as { text: string };
+    const auxParsed = JSON.parse(aux.text) as {
+      model: string;
+      route: Record<string, unknown>;
+    };
+    expect(auxParsed.model).toBe("gpt-5.4-mini");
+    expect(auxParsed.route.apiKey).toBe("aux-token-456");
+
+    await harness.request("shutdown");
+    expect(await harness.proc.exited).toBe(0);
+  });
 });
